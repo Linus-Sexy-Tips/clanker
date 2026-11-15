@@ -104,10 +104,12 @@ ContainerName=clanker
 Image=ghcr.io/linus-sexy-tips/clanker@sha256:<digest>
 Volume=clanker-data:/data
 Volume=%h/clanker/config:/config:ro,Z
-Secret=fluxer_bot_token
-Secret=anthropic_api_key
-Environment=FLUXER_BOT_TOKEN_FILE=/run/secrets/fluxer_bot_token
-Environment=ANTHROPIC_API_KEY_FILE=/run/secrets/anthropic_api_key
+# The secrets are mounted outside /run/secrets, which Podman mounts read-only
+# under ReadOnly=true. crun 1.31 can't create a mount point there.
+Secret=fluxer_bot_token,target=/run/clanker/fluxer_bot_token
+Secret=anthropic_api_key,target=/run/clanker/anthropic_api_key
+Environment=FLUXER_BOT_TOKEN_FILE=/run/clanker/fluxer_bot_token
+Environment=ANTHROPIC_API_KEY_FILE=/run/clanker/anthropic_api_key
 ReadOnly=true
 NoNewPrivileges=true
 DropCapability=ALL
