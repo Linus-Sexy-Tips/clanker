@@ -78,11 +78,11 @@ jobs:
           # The defaults come from the GitHub repository (empty description, licence "AGPL-3.0").
           labels: |
             org.opencontainers.image.title=Clanker
-            org.opencontainers.image.description=Self-hosted Fluxer bot that answers approved users with Claude
+            org.opencontainers.image.description=Self-hosted Fluxer bot for Anthropic and OpenCode Go models
             org.opencontainers.image.licenses=AGPL-3.0-or-later
           annotations: |
             org.opencontainers.image.title=Clanker
-            org.opencontainers.image.description=Self-hosted Fluxer bot that answers approved users with Claude
+            org.opencontainers.image.description=Self-hosted Fluxer bot for Anthropic and OpenCode Go models
             org.opencontainers.image.licenses=AGPL-3.0-or-later
 
       - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
