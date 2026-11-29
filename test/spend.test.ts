@@ -255,3 +255,39 @@ describe("pro tier", () => {
 		expect(spend.userCap("9", [], true)).toBe(5_000_000);
 	});
 });
+
+describe("OpenCode Go and Exa spend accounting", () => {
+	it("uses provider-reported cost plus Exa web cost instead of static token prices", () => {
+		const u = usage({ input_tokens: 1000, output_tokens: 500 });
+		expect(costOf(u, null, { reportedCost: 1_504, webCost: 7_000 })).toBe(8_504);
+		expect(costOf(u, null, { reportedCost: 0, webCost: 1_000 })).toBe(1_000);
+		expect(costOf(u, haiku, { webCost: 7_000 })).toBe(100 + 250 + 7_000);
+	});
+
+	it("records OpenCode Go token breakdown and Exa web counts in the ledger", () => {
+		const { spend, store } = setup();
+		const rec = spend.record("u1", "g", "deepseek-v4.1-flash", usage({ input_tokens: 10, output_tokens: 5 }), false, {
+			reportedCost: 2_000,
+			webSearches: 1,
+			webFetches: 2,
+			webCost: 9_000,
+			opencode: {
+				billingSource: "go-plus",
+				costUsd: 0,
+				allowanceUsd: 0.002,
+				listCostUsd: 0.001,
+				tokens: { input: 144, output: 156, reasoning: 11, cacheRead: 256, cacheWrite5m: 32, cacheWrite1h: 0 },
+			},
+		});
+		expect(rec.cost).toBe(11_000);
+		expect(store.dayStats("2026-11-01")).toEqual({
+			requests: 1,
+			cost: 11_000,
+			inputTokens: 144,
+			cacheWriteTokens: 32,
+			cacheReadTokens: 256,
+			webSearches: 1,
+			webFetches: 2,
+		});
+	});
+});

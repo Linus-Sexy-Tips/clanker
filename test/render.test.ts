@@ -322,6 +322,45 @@ describe("formatAnswer", () => {
 			{ url: "https://future.example/", title: "Future" },
 		]);
 	});
+
+	it("resolves and renumbers Exa [n] markers outside code, skipping links and identifiers", () => {
+		const webSources = [
+			{ id: 1, url: "https://a.example/", title: "A", kind: "search" as const },
+			{ id: 2, url: "https://b.example/", title: "B", kind: "search" as const },
+			{ id: 3, url: "https://c.example/", title: "C", kind: "fetch" as const },
+		];
+		const reply =
+			"First [3], then [1][1], code `[2]`, array arr[2], link [2](https://x.example), unknown [9].\n```ts\nconst x = a[2];\n// [2]\n```";
+		const out = formatAnswer([text(reply)], [], webSources);
+		expect(out.text).toBe(
+			"First [1], then [2], code `[2]`, array arr[2], link [2](https://x.example), unknown [9].\n```ts\nconst x = a[2];\n// [2]\n```",
+		);
+		expect(out.sources).toEqual([
+			{ url: "https://c.example/", title: "C" },
+			{ url: "https://a.example/", title: "A" },
+		]);
+	});
+
+	it("falls back to mentioned URLs, else fetched pages, else top 5 search results when no [n] markers appear", () => {
+		const searchOnly = Array.from({ length: 7 }, (_, i) => ({
+			id: i + 1,
+			url: `https://s${i + 1}.example/`,
+			title: `S${i + 1}`,
+			kind: "search" as const,
+		}));
+		const byUrl = formatAnswer([text("See https://s6.example/ for details.")], [], searchOnly);
+		expect(byUrl.sources).toEqual([{ url: "https://s6.example/", title: "S6" }]);
+
+		const withFetch = [
+			...searchOnly.slice(0, 2),
+			{ id: 3, url: "https://fetched.example/", title: "Fetched", kind: "fetch" as const },
+		];
+		expect(formatAnswer([text("Summary without markers.")], [], withFetch).sources).toEqual([
+			{ url: "https://fetched.example/", title: "Fetched" },
+		]);
+
+		expect(formatAnswer([text("Summary without markers.")], [], searchOnly).sources).toHaveLength(5);
+	});
 });
 
 // ---------------------------------------------------------------- composeReply

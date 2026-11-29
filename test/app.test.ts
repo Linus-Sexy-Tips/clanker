@@ -3,8 +3,9 @@
 
 import { describe, expect, it, vi } from "vitest";
 import { Access } from "../src/access.js";
-import { App } from "../src/app.js";
+import { App, replayedTurnTokens } from "../src/app.js";
 import { ClaudeError, type ClaudeRunner } from "../src/claude.js";
+import { ExaError } from "../src/exa.js";
 import { Guards } from "../src/guards.js";
 import { NoticeIds, ReplayCache } from "../src/replay.js";
 import { Spend } from "../src/spend.js";
@@ -996,5 +997,91 @@ describe("pro tier", () => {
 		});
 		expect(t.runner.calls).toHaveLength(1);
 		expect(t.fluxer.sent.at(-1)?.content).toMatch(/<@20>, you've reached your daily limit of US\$10\.00/);
+	});
+});
+
+describe("OpenCode Go and Exa in App", () => {
+	it("alerts the owner once per day on OpenCode Go auth/limit errors and Exa key/credit errors", async () => {
+		const t = setup();
+		t.runner
+			.next(async () => {
+				throw new ClaudeError("bad key", "auth", 401, { provider: "opencode-go" });
+			})
+			.next(async () => {
+				throw new ClaudeError("bad key", "auth", 401, { provider: "opencode-go" });
+			})
+			.next(async () => {
+				throw new ClaudeError("5h limit", "spend_limit", 429, { provider: "opencode-go" });
+			})
+			.next(async (_m, hooks) => {
+				hooks.onWebToolError?.(new ExaError("bad key", "auth", 401));
+				hooks.onWebToolError?.(new ExaError("bad key", "auth", 401));
+				hooks.onWebToolError?.(new ExaError("out of credit", "spend_limit", 402));
+				hooks.onCallEnd(usage(), "deepseek-v4.1-flash", { reportedCost: 500 });
+				const content = [textBlock("Done without web.")];
+				return { stop: "end_turn", content, pieces: [content], refusalCategory: null, lastUsage: usage() };
+			});
+
+		await t.say({ author: allowed, content: `${t.mention} one`, mentions: t.botMentions });
+		expect(t.fluxer.sent.find((m) => m.channelId === "500")?.content).toContain("OpenCode Go");
+		await t.say({ author: allowed, content: `${t.mention} two`, mentions: t.botMentions });
+		await t.say({ author: allowed, content: `${t.mention} three`, mentions: t.botMentions });
+		await t.say({ author: allowed, content: `${t.mention} four`, mentions: t.botMentions });
+
+		const ownerDms = t.fluxer.sent.filter((m) => m.channelId === "dm-1").map((m) => m.content);
+		expect(ownerDms).toEqual([
+			expect.stringContaining("OPENCODE_API_KEY"),
+			expect.stringContaining("OpenCode Console"),
+			expect.stringContaining("EXA_API_KEY"),
+			expect.stringContaining("Exa dashboard"),
+		]);
+	});
+
+	it("passes a stable sessionId across follow-ups, stores Exa tool history for replay, and renders Exa sources", async () => {
+		const t = setup();
+		const toolHistory: MessageParam[] = [
+			{
+				role: "assistant",
+				content: [{ type: "tool_use", id: "t1", name: "web_search", input: { query: "fluxer" } }],
+			},
+			{
+				role: "user",
+				content: [{ type: "tool_result", tool_use_id: "t1", content: "[1] Fluxer — https://fluxer.app/" }],
+			},
+			{ role: "assistant", content: [textBlock("Fluxer is open source [1].")] },
+		];
+		t.runner
+			.next(async (_m, hooks) => {
+				hooks.onCallEnd(usage(), "deepseek-v4.1-flash", { reportedCost: 1_000, webSearches: 1, webCost: 7_000 });
+				return {
+					stop: "end_turn",
+					content: [textBlock("Fluxer is open source [1].")],
+					pieces: [[textBlock("Fluxer is open source [1].")]],
+					history: toolHistory,
+					webSources: [{ id: 1, url: "https://fluxer.app/", title: "Fluxer", kind: "search" }],
+					refusalCategory: null,
+					lastUsage: usage(),
+				};
+			})
+			.answer("More details.");
+
+		const q1 = await t.say({ author: allowed, content: `${t.mention} what is fluxer?`, mentions: t.botMentions });
+		const botReply = t.fluxer.sent.at(-1)!;
+		expect(botReply.content).toContain("Fluxer is open source [1].");
+		expect(botReply.content).toContain("**Sources**\n1. [Fluxer](<https://fluxer.app/>)");
+
+		await t.say({
+			author: allowed,
+			content: "tell me more",
+			reference: { messageId: botReply.id, channelId: "500", guildId: "300" },
+			referenced: t.fluxer.messages.get(botReply.id),
+		});
+
+		expect(t.runner.sessionIds[0]).toBeTruthy();
+		expect(t.runner.sessionIds[1]).toBe(t.runner.sessionIds[0]);
+		// Second turn replayed the full tool_use + tool_result + assistant history.
+		expect(t.runner.calls[1]).toHaveLength(5);
+		expect(replayedTurnTokens([], 100, toolHistory)).toBeGreaterThan(100);
+		expect(q1.id).toBeTruthy();
 	});
 });

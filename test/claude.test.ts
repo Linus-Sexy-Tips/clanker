@@ -15,18 +15,23 @@ import {
 	callDeadlineMs,
 	classifyError,
 	createTransport,
+	parseOpenCodeUsage,
 	type RunHooks,
 	type RunnerOptions,
 } from "../src/claude.js";
+import { parseConfig } from "../src/config.js";
+import { ExaError, type WebTools } from "../src/exa.js";
 import { createLogger } from "../src/log.js";
 import type {
 	ApiMessage,
+	CallCostMeta,
 	ClaudeStream,
 	ClaudeTransport,
 	ContentBlock,
 	MessageCreateParams,
 	MessageParam,
 	StreamEvent,
+	StreamRequestOptions,
 	ToolStatus,
 	Usage,
 } from "../src/types.js";
@@ -1511,5 +1516,271 @@ describe("createTransport", () => {
 			expect(r.texts).toEqual(["never"]);
 			expect(r.calls).toHaveLength(1);
 		});
+	});
+});
+
+describe("OpenCode Go and Exa integration in ClaudeRunner", () => {
+	const goEnv = { FLUXER_BOT_TOKEN: "100.secret", OPENCODE_API_KEY: "oc_sk_live", EXA_API_KEY: "exa_live" };
+	const goConfig = (extra = "") =>
+		parseConfig(
+			`owner_id = "1"
+[model]
+provider = "opencode-go"
+name = "deepseek-v4.1-flash"
+[tools]
+provider = "exa"
+${extra}`,
+			goEnv,
+		);
+
+	it("buildParams sends client web_search and web_fetch definitions when tools.provider is exa", () => {
+		const loaded = goConfig();
+		const params = buildParams(loaded, USER);
+		expect(params.model).toBe("deepseek-v4.1-flash");
+		expect(params.tools).toEqual([
+			expect.objectContaining({ name: "web_search", input_schema: expect.objectContaining({ required: ["query"] }) }),
+			expect.objectContaining({ name: "web_fetch", input_schema: expect.objectContaining({ required: ["url"] }) }),
+		]);
+	});
+
+	it("createTransport targets OpenCode Go with Bearer auth, custom User-Agent, and x-opencode-session", async () => {
+		const seen: Array<{ url: string; headers: Headers }> = [];
+		const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			seen.push({ url: String(input), headers: new Headers(init?.headers) });
+			const msg = apiMessage([text("Hello")], { model: "deepseek-v4.1-flash" });
+			const events = streamEvents(msg).map((ev) =>
+				ev.type === "message_delta"
+					? {
+							...ev,
+							usage: {
+								...ev.usage,
+								cost: 0,
+								opencode: {
+									billing_source: "go-plus",
+									list_cost: 0.0001,
+									allowance: 0.00012,
+									tokens: { input: 80, output: 12, reasoning: 4, cache_read: 20, cache_write_5m: 0, cache_write_1h: 0 },
+								},
+							},
+						}
+					: ev,
+			);
+			return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), {
+				status: 200,
+				headers: { "content-type": "text/event-stream" },
+			});
+		};
+		const loaded = goConfig();
+		const transport = createTransport("oc_sk_live", {
+			provider: "opencode-go",
+			version: "0.7.0",
+			fetch: fakeFetch,
+			maxRetries: 0,
+			log: quietLog,
+		});
+		const runner = new ClaudeRunner({ loaded, transports: { "opencode-go": transport }, log: quietLog });
+		const calls: Array<{ usage: Usage | null; model: string; meta?: CallCostMeta }> = [];
+		const res = await runner.run(
+			USER,
+			{
+				progress: { onText: () => {}, onToolStatus: () => {} },
+				onCallEnd: (u, m, meta) => calls.push({ usage: u, model: m, meta }),
+			},
+			loaded,
+			{ sessionId: "ses_abc123" },
+		);
+
+		expect(res.stop).toBe("end_turn");
+		expect(seen).toHaveLength(1);
+		expect(seen[0]?.url).toBe("https://opencode.ai/inference/go/anthropic/v1/messages");
+		expect(seen[0]?.headers.get("authorization")).toBe("Bearer oc_sk_live");
+		expect(seen[0]?.headers.get("x-api-key")).toBeNull();
+		expect(seen[0]?.headers.get("user-agent")).toBe("clanker/0.7.0");
+		expect(seen[0]?.headers.get("x-opencode-session")).toBe("ses_abc123");
+		expect(calls[0]?.meta).toEqual({
+			reportedCost: 120,
+			opencode: {
+				billingSource: "go-plus",
+				costUsd: 0,
+				allowanceUsd: 0.00012,
+				listCostUsd: 0.0001,
+				tokens: { input: 80, output: 12, reasoning: 4, cacheRead: 20, cacheWrite5m: 0, cacheWrite1h: 0 },
+			},
+		});
+	});
+
+	it("parseOpenCodeUsage returns null for normal Anthropic usage and parses OpenCode metadata", () => {
+		expect(parseOpenCodeUsage({ input_tokens: 10, output_tokens: 5 })).toBeNull();
+		expect(
+			parseOpenCodeUsage({
+				cost: 0.002,
+				opencode: { billing_source: "balance", list_cost: 0.002, allowance: 0 },
+			}),
+		).toEqual({ billingSource: "balance", costUsd: 0.002, allowanceUsd: 0, listCostUsd: 0.002 });
+	});
+
+	it("classifies OpenCode Go EntitlementError and UsageLimitError with provider tag", () => {
+		const ent = new APIError(
+			403,
+			{ type: "error", error: { type: "EntitlementError", message: "OpenCode Go subscription required." } },
+			"OpenCode Go subscription required.",
+			new Headers(),
+		);
+		expect(classifyError(ent, "opencode-go")).toMatchObject({ kind: "auth", provider: "opencode-go", status: 403 });
+
+		const lim = new APIError(
+			429,
+			{ type: "error", error: { type: "UsageLimitError", message: "5-hour usage limit reached." } },
+			"5-hour usage limit reached.",
+			new Headers(),
+		);
+		expect(classifyError(lim, "opencode-go")).toMatchObject({
+			kind: "spend_limit",
+			provider: "opencode-go",
+			status: 429,
+		});
+	});
+
+	it("runs Exa web_search and web_fetch tool loops, tracks costs/sources, enforces limits, and builds replay history", async () => {
+		const loaded = goConfig("[tools.web_search]\nmax_uses = 1\n[tools.web_fetch]\nmax_uses = 1");
+		const clientToolUse = (id: string, name: string, input: Record<string, unknown>): ContentBlock => ({
+			type: "tool_use",
+			id,
+			name,
+			input,
+			caller: { type: "direct" },
+		});
+		const replies: ApiMessage[] = [
+			apiMessage([clientToolUse("t1", "web_search", { query: "fluxer" })], { stop: "tool_use" }),
+			apiMessage(
+				[
+					clientToolUse("t2", "web_search", { query: "second blocked by cap" }),
+					clientToolUse("t3", "web_fetch", { url: "https://fluxer.app/" }),
+				],
+				{ stop: "tool_use" },
+			),
+			apiMessage([text("Fluxer is open source [1].")], { stop: "end_turn" }),
+		];
+		const sentParams: Array<{ params: MessageCreateParams; opts?: StreamRequestOptions }> = [];
+		const transport: ClaudeTransport = {
+			stream(params, reqOpts) {
+				sentParams.push({ params, opts: reqOpts });
+				const msg = replies.shift()!;
+				const events = streamEvents(msg);
+				return {
+					async *[Symbol.asyncIterator]() {
+						for (const ev of events) yield ev;
+					},
+					finalMessage: async () => msg,
+					abort: () => {},
+				};
+			},
+		};
+		const searchCalls: string[] = [];
+		const fetchCalls: string[] = [];
+		const webTools: WebTools = {
+			async search(query) {
+				searchCalls.push(query);
+				return {
+					cost: 7_000,
+					results: [
+						{ url: "https://fluxer.app/", title: "Fluxer", publishedDate: "2026-11-01", snippet: "Chat app." },
+						{ url: "https://other.example/", title: "Other", publishedDate: null, snippet: "Noise." },
+					],
+				};
+			},
+			async fetch(url) {
+				fetchCalls.push(url);
+				return { ok: true, url, title: "Fluxer Home", text: "Detailed page body.", cost: 1_000 };
+			},
+		};
+		const statuses: Array<ToolStatus | null> = [];
+		const callMetas: Array<CallCostMeta | undefined> = [];
+		const runner = new ClaudeRunner({ loaded, transport, webTools, log: quietLog });
+		const res = await runner.run(
+			USER,
+			{
+				progress: { onText: () => {}, onToolStatus: (s) => statuses.push(s) },
+				onCallEnd: (_u, _m, meta) => callMetas.push(meta),
+			},
+			loaded,
+			{ sessionId: "ses_1" },
+		);
+
+		expect(res.stop).toBe("end_turn");
+		expect(searchCalls).toEqual(["fluxer"]); // 2nd search blocked by max_uses = 1
+		expect(fetchCalls).toEqual(["https://fluxer.app/"]);
+		expect(sentParams.every((c) => c.opts?.headers?.["x-opencode-session"] === "ses_1")).toBe(true);
+		// Second call received the tool_result from search; third call got limit error + fetched page.
+		const thirdMsgs = sentParams[2]?.params.messages ?? [];
+		const secondToolResults = thirdMsgs[4]?.content as Array<{
+			tool_use_id: string;
+			is_error?: boolean;
+			content: string;
+		}>;
+		expect(secondToolResults[0]).toMatchObject({ tool_use_id: "t2", is_error: true });
+		expect(secondToolResults[0]?.content).toMatch(/limit reached/i);
+		expect(secondToolResults[1]).toMatchObject({ tool_use_id: "t3" });
+		expect(secondToolResults[1]?.content).toContain("[1] Fluxer Home — https://fluxer.app/");
+		// Deduplicated URL keeps ID 1 and upgrades kind to "fetch".
+		expect(res.webSources).toEqual([
+			{ id: 1, url: "https://fluxer.app/", title: "Fluxer", kind: "fetch" },
+			{ id: 2, url: "https://other.example/", title: "Other", kind: "search" },
+		]);
+		expect(res.history).toHaveLength(5);
+		expect(callMetas).toEqual([
+			{ webSearches: 1, webFetches: 0, webCost: 7_000 },
+			{ webSearches: 0, webFetches: 1, webCost: 1_000 },
+			undefined,
+		]);
+		expect(statuses).toContainEqual({ tool: "web_search", query: "fluxer" });
+		expect(statuses).toContainEqual({ tool: "web_fetch", url: "https://fluxer.app/" });
+		expect(statuses.at(-1)).toBeNull();
+	});
+
+	it("surfaces Exa API errors to onWebToolError and lets the model continue", async () => {
+		const loaded = goConfig();
+		const replies: ApiMessage[] = [
+			apiMessage(
+				[{ type: "tool_use", id: "t1", name: "web_search", input: { query: "test" }, caller: { type: "direct" } }],
+				{ stop: "tool_use" },
+			),
+			apiMessage([text("Couldn't search, answering from memory.")], { stop: "end_turn" }),
+		];
+		const transport: ClaudeTransport = {
+			stream() {
+				const msg = replies.shift()!;
+				const events = streamEvents(msg);
+				return {
+					async *[Symbol.asyncIterator]() {
+						for (const ev of events) yield ev;
+					},
+					finalMessage: async () => msg,
+					abort: () => {},
+				};
+			},
+		};
+		const webTools: WebTools = {
+			async search() {
+				throw new ExaError("out of credits", "spend_limit", 402);
+			},
+			async fetch() {
+				throw new Error("unused");
+			},
+		};
+		const webErrors: ExaError[] = [];
+		const runner = new ClaudeRunner({ loaded, transport, webTools, log: quietLog });
+		const res = await runner.run(
+			USER,
+			{
+				progress: { onText: () => {}, onToolStatus: () => {} },
+				onCallEnd: () => {},
+				onWebToolError: (err) => webErrors.push(err),
+			},
+			loaded,
+		);
+		expect(res.stop).toBe("end_turn");
+		expect(webErrors).toHaveLength(1);
+		expect(webErrors[0]?.kind).toBe("spend_limit");
 	});
 });

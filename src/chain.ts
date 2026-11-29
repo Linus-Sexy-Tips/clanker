@@ -3,6 +3,7 @@
 // messages, estimate their size, and assemble the request either as an exact replay of an
 // earlier request plus one new user turn, or rebuilt from Fluxer text.
 
+import { createHash } from "node:crypto";
 import { THREAD_POINTER } from "./render.js";
 import type { NoticeIds, ReplayCache, ReplayEntry } from "./replay.js";
 import { formatDate, formatLabelTime, weekday } from "./time.js";
@@ -83,6 +84,8 @@ export type BuildResult =
 			count: number;
 			/** The bot message whose replay entry was used; null in rebuilt mode. */
 			anchorId: string | null;
+			/** Stable opaque session ID for this conversation (derived from its root message ID). */
+			sessionId: string;
 	  }
 	| {
 			ok: false;
@@ -91,6 +94,11 @@ export type BuildResult =
 			tokens: number;
 			count: number;
 	  };
+
+/** Opaque, deterministic session ID for a conversation root so raw Fluxer IDs aren't sent to providers. */
+export function deriveSessionId(rootId: string): string {
+	return `ses_${createHash("sha256").update(`clanker:${rootId}`).digest("hex").slice(0, 24)}`;
+}
 
 // ---------------------------------------------------------------- estimates
 
@@ -246,6 +254,8 @@ interface Walk {
 	tokens: number;
 	tooLong: boolean;
 	anchor: Anchor | null;
+	/** Oldest Fluxer message ID reached in the walk (used to derive a stable session ID). */
+	rootId: string;
 }
 
 /** State for one buildChain call. Fetched messages and downloaded images are reused by a second walk. */
@@ -330,12 +340,14 @@ async function walk(build: Build, useReplay: boolean): Promise<Walk> {
 
 	let msg: ChatMessage | null = trigger;
 	let child: ChatMessage | null = null;
+	let rootId = trigger.id;
 	while (msg) {
 		if (seen.has(msg.id)) {
 			deps.log.warn("reply chain loops back on itself", { messageId: msg.id });
 			break;
 		}
 		seen.add(msg.id);
+		rootId = msg.id;
 
 		const fromBot = msg !== trigger && msg.author.id === deps.botId;
 		if (msg !== trigger && deps.notices.has(msg.id)) {
@@ -345,7 +357,7 @@ async function walk(build: Build, useReplay: boolean): Promise<Walk> {
 				// Only the answer nearest to the trigger can anchor a replay.
 				anchorPending = false;
 				const entry = deps.replay.get(msg.id, deps.fingerprint);
-				if (entry) return { items, tokens, tooLong: false, anchor: { msg, entry } };
+				if (entry) return { items, tokens, tooLong: false, anchor: { msg, entry }, rootId };
 			}
 			if (!isThreadPointer(msg)) {
 				items.push({ role: "assistant", msg });
@@ -375,12 +387,12 @@ async function walk(build: Build, useReplay: boolean): Promise<Walk> {
 		}
 
 		if (items.length > limits.maxMessages || tokens > limits.maxChainTokens) {
-			return { items, tokens, tooLong: true, anchor: null };
+			return { items, tokens, tooLong: true, anchor: null, rootId };
 		}
 		child = msg;
 		msg = await parentOf(build, msg);
 	}
-	return { items, tokens, tooLong: false, anchor: null };
+	return { items, tokens, tooLong: false, anchor: null, rootId };
 }
 
 /** The channel message a long answer left behind when it moved to a thread. */
@@ -468,13 +480,16 @@ async function replay(build: Build, walked: Walk, anchor: Anchor): Promise<Build
 	const tokens = entry.tokens + turn.tokens;
 	if (tokens > limits.maxChainTokens) return overBudget(tokens);
 
-	const messages: MessageParam[] = [
-		...withReplayMarker(entry.messages),
-		...entry.assistant.map((piece): MessageParam => ({ role: "assistant", content: piece })),
-		...turn.messages,
-	];
+	const messages: MessageParam[] = entry.history
+		? [...withReplayMarker([...entry.messages, ...entry.history]), ...turn.messages]
+		: [
+				...withReplayMarker(entry.messages),
+				...entry.assistant.map((piece): MessageParam => ({ role: "assistant", content: piece })),
+				...turn.messages,
+			];
+	const sessionId = entry.sessionId ?? deriveSessionId(walked.rootId);
 	logBuilt(build, "replay", items, tokens);
-	return { ok: true, mode: "replay", messages, tokens, count, anchorId: anchor.msg.id };
+	return { ok: true, mode: "replay", messages, tokens, count, anchorId: anchor.msg.id, sessionId };
 }
 
 /** Rebuilt mode: the whole chain rendered from Fluxer text. */
@@ -489,7 +504,15 @@ async function rebuild(build: Build, walked: Walk): Promise<BuildResult> {
 	const count = walked.items.length;
 	if (tokens > limits.maxChainTokens) return { ok: false, reason: "too_long", tokens, count };
 	logBuilt(build, "rebuilt", walked.items, tokens);
-	return { ok: true, mode: "rebuilt", messages, tokens, count, anchorId: null };
+	return {
+		ok: true,
+		mode: "rebuilt",
+		messages,
+		tokens,
+		count,
+		anchorId: null,
+		sessionId: deriveSessionId(walked.rootId),
+	};
 }
 
 function logBuilt(build: Build, mode: "replay" | "rebuilt", items: Item[], tokens: number): void {

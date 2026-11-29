@@ -16,6 +16,7 @@ import {
 	usageText,
 } from "./commands.js";
 import { applyPersonality, type LoadedConfig, type Tier } from "./config.js";
+import type { ExaError } from "./exa.js";
 import type { Guards } from "./guards.js";
 import { formatUsd, usd } from "./money.js";
 import { MAX_PERSONALITY_CHARS } from "./prompt.js";
@@ -34,6 +35,7 @@ import {
 	stripBotMentions,
 } from "./triggers.js";
 import {
+	type CallCostMeta,
 	type ChatMessage,
 	type Clock,
 	type ContentBlock,
@@ -371,13 +373,13 @@ export class App {
 				onText: (text: string) => streamer.update(text),
 				onToolStatus: (status: ToolStatus | null) => streamer.status(status),
 			},
-			onCallEnd: (usage: Usage | null, model: string) => {
+			onCallEnd: (usage: Usage | null, model: string, meta?: CallCostMeta) => {
 				// Never throws into the runner: the answer is already paid for and should still be posted.
 				try {
 					if (usage) {
 						accepted++;
-						outputTokens += usage.output_tokens;
-						const rec = spend.record(userId, msg.guildId, model, usage, pro);
+						outputTokens += meta?.opencode?.tokens?.output ?? usage.output_tokens;
+						const rec = spend.record(userId, msg.guildId, model, usage, pro, meta);
 						log.info("call cost", { cost: rec.cost, month: rec.month });
 						this.ledgerHealth(rec.recorded);
 						for (const pct of rec.alerts) void this.monthlyAlert(pct, rec.month);
@@ -385,6 +387,9 @@ export class App {
 				} catch (err) {
 					log.error("couldn't record a call's cost", { err });
 				}
+			},
+			onWebToolError: (err: ExaError) => {
+				void this.recordWebFailure(err);
 			},
 		};
 
@@ -401,10 +406,10 @@ export class App {
 			}
 			log.info("chain built", { mode: built.mode, messages: built.count, tokens: built.tokens });
 
-			// 9. Claude.
+			// 9. Model call.
 			let result: TurnResult;
 			try {
-				result = await runner.run(built.messages, hooks, tier);
+				result = await runner.run(built.messages, hooks, tier, { sessionId: built.sessionId });
 			} catch (err) {
 				// Only a rejection of the first call can be about the replayed prefix: once a call was
 				// accepted, the same prefix was fine.
@@ -429,7 +434,7 @@ export class App {
 					);
 					return;
 				}
-				result = await runner.run(built.messages, hooks, tier);
+				result = await runner.run(built.messages, hooks, tier, { sessionId: built.sessionId });
 			}
 
 			// 10. Post the reply.
@@ -442,7 +447,9 @@ export class App {
 					fingerprint: tier.fingerprint,
 					messages: withoutCacheMarkers(built.messages),
 					assistant: result.pieces,
-					tokens: built.tokens + replayedTurnTokens(result.pieces, outputTokens),
+					...(result.history ? { history: withoutCacheMarkers(result.history) } : {}),
+					sessionId: built.sessionId,
+					tokens: built.tokens + replayedTurnTokens(result.pieces, outputTokens, result.history),
 					count: built.count + ids.length,
 				});
 			}
@@ -451,8 +458,11 @@ export class App {
 			log.info("answered", { stop: result.stop, parts: ids.length });
 		} catch (err) {
 			log.error("answer failed", { err });
-			// Only blame Claude when the call to Claude failed (not, say, fetching the chain from Fluxer).
-			await this.finishNotice(streamer, err instanceof ClaudeError ? notices.unavailable() : notices.failed());
+			// Only blame the model provider when the model call failed (not, say, fetching the chain from Fluxer).
+			await this.finishNotice(
+				streamer,
+				err instanceof ClaudeError ? notices.unavailable(err.provider) : notices.failed(),
+			);
 			await this.recordFailure(err);
 		} finally {
 			streamer.stop();
@@ -462,7 +472,7 @@ export class App {
 	/** The text to post for a finished turn. */
 	private finalText(result: TurnResult, history: MessageParam[]): { text: string; hasText: boolean } {
 		if (result.stop === "refusal") return { text: notices.refusal(), hasText: false };
-		const { text, sources } = formatAnswer(result.content as ContentBlock[], history);
+		const { text, sources } = formatAnswer(result.content as ContentBlock[], history, result.webSources);
 		const notes: string[] = [];
 		if (result.stop === "max_tokens") notes.push(notices.cutOff());
 		if (result.stop === "pause_limit") notes.push(notices.pauseLimit());
@@ -690,6 +700,7 @@ export class App {
 			case "help":
 				text = helpText({
 					botName: fluxer.botUser?.globalName ?? fluxer.botUser?.username ?? "Clanker",
+					provider: tier.config.model.provider,
 					model: tier.config.model.name,
 					effort: tier.config.model.effort,
 					dailyCap: spend.userCap(msg.author.id, who.roles, pro),
@@ -697,6 +708,7 @@ export class App {
 					sourceUrl: config.source_url,
 					webSearch: config.tools.web_search.enabled,
 					webFetch: config.tools.web_fetch.enabled,
+					webProvider: config.tools.provider,
 					// DMs are for the owner, admins and users allowed by ID, not for roles.
 					dms: config.dms.enabled && (who.reason === "owner" || who.reason === "admin" || who.reason === "user"),
 					pro,
@@ -737,11 +749,17 @@ export class App {
 						version: this.d.version,
 						uptimeMs: clock.now() - this.d.startedAt,
 						connection: fluxer.connectionState,
+						provider: config.model.provider,
 						model: config.model.name,
 						effort: config.model.effort,
 						pro: this.d.loaded.pro
-							? { model: this.d.loaded.pro.config.model.name, effort: this.d.loaded.pro.config.model.effort }
+							? {
+									provider: this.d.loaded.pro.config.model.provider,
+									model: this.d.loaded.pro.config.model.name,
+									effort: this.d.loaded.pro.config.model.effort,
+								}
 							: null,
+						webProvider: config.tools.provider,
 						guilds: Object.keys(config.guilds).map((id) => ({ id, name: fluxer.guild(id)?.name ?? null })),
 						today: store.dayStats(p.day),
 						month: spend.monthTotal(),
@@ -999,15 +1017,19 @@ export class App {
 	private async recordFailure(err: unknown): Promise<void> {
 		this.consecutiveFailures++;
 		const kind = err instanceof ClaudeError ? err.kind : null;
-		if (kind === "auth" || kind === "spend_limit") {
+		if (err instanceof ClaudeError && (kind === "auth" || kind === "spend_limit")) {
 			// These fail until the owner acts: one DM per incident (and day), not one per request.
-			const key = `${kind}:${this.d.spend.periods().day}`;
+			const key = `${err.provider}:${kind}:${this.d.spend.periods().day}`;
 			if (this.alerted.has(key)) return;
 			this.alerted.add(key); // before the await, so concurrent failures can't both alert
 			await this.alertOwner(
-				kind === "auth"
-					? "The Anthropic API rejected my API key. Check ANTHROPIC_API_KEY."
-					: "The Anthropic API refused a request because of a spend limit or billing problem (workspace limit, usage tier cap, or no credit left). Check the Console.",
+				err.provider === "opencode-go"
+					? kind === "auth"
+						? "OpenCode Go rejected my API key or subscription. Check OPENCODE_API_KEY and your Go plan."
+						: "OpenCode Go refused a request because of a usage limit or billing problem (5-hour, weekly, or monthly limit, or no credit left). Check the OpenCode Console."
+					: kind === "auth"
+						? "The Anthropic API rejected my API key. Check ANTHROPIC_API_KEY."
+						: "The Anthropic API refused a request because of a spend limit or billing problem (workspace limit, usage tier cap, or no credit left). Check the Console.",
 			);
 			return;
 		}
@@ -1016,6 +1038,19 @@ export class App {
 				`My last ${FAILURE_ALERT_AFTER} answers failed (latest: ${failureLabel(err)}). I'll keep trying; check the logs.`,
 			);
 		}
+	}
+
+	/** Alerts the owner once per day when Exa rejects the API key or credits run out. */
+	private async recordWebFailure(err: ExaError): Promise<void> {
+		if (err.kind !== "auth" && err.kind !== "spend_limit") return;
+		const key = `exa:${err.kind}:${this.d.spend.periods().day}`;
+		if (this.alerted.has(key)) return;
+		this.alerted.add(key);
+		await this.alertOwner(
+			err.kind === "auth"
+				? "The Exa API rejected my API key. Check EXA_API_KEY."
+				: "The Exa API refused a request because of a credit or spending limit. Check the Exa dashboard.",
+		);
 	}
 
 	/** Tells the owner once when the spending ledger can't be written, and again only after it recovered. */
@@ -1047,7 +1082,7 @@ export class App {
 
 /** Where a failed answer went wrong, for the owner alert. */
 function failureLabel(err: unknown): string {
-	if (err instanceof ClaudeError) return `Claude ${err.kind}`;
+	if (err instanceof ClaudeError) return `${err.provider === "opencode-go" ? "OpenCode Go" : "Claude"} ${err.kind}`;
 	if (err instanceof FluxerRequestError) return `Fluxer ${err.status ?? err.code ?? "network error"}`;
 	return err instanceof Error ? err.name : "unknown error";
 }
@@ -1056,7 +1091,24 @@ function failureLabel(err: unknown): string {
  * Estimated size of a stored answer when it is replayed: its output tokens (text and hidden
  * thinking) plus the tool calls and results it carries, which come back as input next time.
  */
-export function replayedTurnTokens(pieces: ContentBlock[][], outputTokens: number): number {
+export function replayedTurnTokens(
+	pieces: ContentBlock[][],
+	outputTokens: number,
+	history?: readonly MessageParam[],
+): number {
+	if (history) {
+		const carried: unknown[] = [];
+		for (const msg of history) {
+			if (msg.role === "user") {
+				carried.push(msg.content);
+			} else if (typeof msg.content !== "string") {
+				for (const b of msg.content) {
+					if (b.type !== "text" && b.type !== "thinking" && b.type !== "redacted_thinking") carried.push(b);
+				}
+			}
+		}
+		return outputTokens + (carried.length > 0 ? estimateTokens(JSON.stringify(carried)) : 0);
+	}
 	const carried = pieces
 		.flat()
 		.filter((b) => b.type !== "text" && b.type !== "thinking" && b.type !== "redacted_thinking");

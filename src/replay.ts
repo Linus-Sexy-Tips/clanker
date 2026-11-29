@@ -6,7 +6,7 @@
 import type { Clock, ContentBlock, MessageParam } from "./types.js";
 
 export interface ReplayEntry {
-	/** Config fingerprint (model, effort, system prompt, tools...) the entry was made with. */
+	/** Config fingerprint (provider, model, effort, system prompt, tools...) the entry was made with. */
 	fingerprint: string;
 	/** Exactly what was sent, ending with the user turn that was answered. */
 	messages: MessageParam[];
@@ -15,7 +15,14 @@ export interface ReplayEntry {
 	 * pause_turn has several pieces, replayed as consecutive assistant messages, as sent.
 	 */
 	assistant: ContentBlock[][];
-	/** Size of messages + assistant in tokens (from usage), excluding system and tools. */
+	/**
+	 * Full turn messages when the turn ran client-side tool calls (assistant tool_use, user
+	 * tool_result, assistant answer). When set, replay appends these instead of `assistant`.
+	 */
+	history?: MessageParam[];
+	/** Stable conversation session ID (for providers that route/cache by session header). */
+	sessionId?: string;
+	/** Size of messages + assistant/history in tokens (from usage), excluding system and tools. */
 	tokens: number;
 	/** Fluxer messages in the chain up to and including this answer (for context.max_messages). */
 	count?: number;
@@ -63,7 +70,7 @@ export class ReplayCache {
 		this.sweep();
 		// Counts the whole entry, even when its prefix shares objects with an older entry.
 		// That overestimates memory, which is the safe direction for a cap.
-		const bytes = approxBytes(entry.messages) + approxBytes(entry.assistant);
+		const bytes = approxBytes(entry.messages) + approxBytes(entry.history ?? entry.assistant);
 		if (bytes > this.opts.maxBytes) return;
 		for (const id of botMessageIds) {
 			const old = this.byId.get(id);

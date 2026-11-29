@@ -3,10 +3,15 @@
 
 import { formatUsd } from "./money.js";
 import { formatDate, formatDuration } from "./time.js";
-import type { ConnectionState, Micros } from "./types.js";
+import type { ConnectionState, Micros, ModelProvider, WebProvider } from "./types.js";
+
+function providerLabel(provider: ModelProvider): string {
+	return provider === "opencode-go" ? "OpenCode Go" : "Anthropic";
+}
 
 export interface HelpInfo {
 	botName: string;
+	provider?: ModelProvider;
 	model: string;
 	effort: string;
 	dailyCap: Micros;
@@ -14,6 +19,7 @@ export interface HelpInfo {
 	sourceUrl: string;
 	webSearch: boolean;
 	webFetch: boolean;
+	webProvider?: WebProvider;
 	dms: boolean;
 	/** The asker is on the pro tier (model and dailyCap are already the pro ones). */
 	pro?: boolean;
@@ -24,19 +30,25 @@ export interface HelpInfo {
 }
 
 export function helpText(i: HelpInfo): string {
+	const provider = i.provider ?? "anthropic";
+	const viaWeb = i.webProvider === "exa" ? " via Exa" : "";
 	const web =
 		i.webSearch && i.webFetch
-			? "I can search the web and read links."
+			? `I can search the web and read links${viaWeb}.`
 			: i.webSearch
-				? "I can search the web."
+				? `I can search the web${viaWeb}.`
 				: i.webFetch
-					? "I can read links."
+					? `I can read links${viaWeb}.`
 					: "I can't use the web.";
+	const modelLine =
+		provider === "anthropic"
+			? `with Claude (\`${i.model}\`, effort ${i.effort}) from Anthropic.`
+			: `with \`${i.model}\` (effort ${i.effort}) via OpenCode Go.`;
 	return [
-		`**${i.botName}** is an AI assistant: a bot, not a person. It answers ${i.pro ? "you (pro) " : ""}with Claude (\`${i.model}\`, effort ${i.effort}) from Anthropic.`,
+		`**${i.botName}** is an AI assistant: a bot, not a person. It answers ${i.pro ? "you (pro) " : ""}${modelLine}`,
 		"",
 		`- Mention me with a question, or reply to one of my messages to continue.${i.dms ? " You can also DM me." : ""}`,
-		"- I only see the reply chain you're in, not the rest of the channel. That chain is sent to Anthropic to write the answer.",
+		`- I only see the reply chain you're in, not the rest of the channel. That chain is sent to ${providerLabel(provider)} to write the answer.`,
 		`- ${web}`,
 		"- Commands: mention me with just `help` or `usage`.",
 		"",
@@ -166,10 +178,12 @@ export function statusText(i: {
 	version: string;
 	uptimeMs: number;
 	connection: ConnectionState;
+	provider?: ModelProvider;
 	model: string;
 	effort: string;
 	/** The pro tier's model, or null when it's off. */
-	pro?: { model: string; effort: string } | null;
+	pro?: { provider?: ModelProvider; model: string; effort: string } | null;
+	webProvider?: WebProvider;
 	guilds: Array<{ id: string; name: string | null }>;
 	today: {
 		requests: number;
@@ -190,9 +204,15 @@ export function statusText(i: {
 	const prompt = t.inputTokens + t.cacheWriteTokens + t.cacheReadTokens;
 	const hit = prompt > 0 ? `${Math.round((t.cacheReadTokens / prompt) * 100)}%` : "n/a";
 	const guilds = i.guilds.length > 0 ? i.guilds.map((g) => (g.name ? `${g.name} (${g.id})` : g.id)).join(", ") : "none";
+	const provider = i.provider ?? "anthropic";
+	const std = `\`${i.model}\` (${providerLabel(provider)}, effort ${i.effort})`;
+	const pro = i.pro
+		? `; pro: \`${i.pro.model}\` (${providerLabel(i.pro.provider ?? provider)}, effort ${i.pro.effort})`
+		: "";
+	const web = i.webProvider === "exa" ? "; web: Exa" : "";
 	return [
 		`**Clanker ${i.version}**: up ${formatDuration(i.uptimeMs)}, gateway ${i.connection}`,
-		`Model: \`${i.model}\`, effort ${i.effort}${i.pro ? `; pro: \`${i.pro.model}\`, effort ${i.pro.effort}` : ""}`,
+		`Model: ${std}${pro}${web}`,
 		`Communities: ${guilds}`,
 		`Today: ${plural(t.requests, "API call")}, ${formatUsd(t.cost)}, ${plural(t.webSearches, "search", "searches")}, ${plural(t.webFetches, "fetch", "fetches")}`,
 		`Cache today: ${hit} of prompt tokens read from cache (${t.cacheReadTokens} read, ${t.cacheWriteTokens} written, ${t.inputTokens} uncached)`,
@@ -211,7 +231,8 @@ export const notices = {
 	tooLong: (maxMessages: number, maxTokens: number) =>
 		`This reply chain is too long for me (my limit is ${maxMessages} messages or about ${maxTokens.toLocaleString("en-US")} tokens). Please start a new one by mentioning me in a fresh message.`,
 	busy: () => "I'm busy with other requests right now. Please try again in a minute.",
-	unavailable: () => "Sorry, I can't reach Claude right now. Please try again in a few minutes.",
+	unavailable: (provider: ModelProvider = "anthropic") =>
+		`Sorry, I can't reach ${provider === "opencode-go" ? "OpenCode Go" : "Claude"} right now. Please try again in a few minutes.`,
 	failed: () => "Sorry, something went wrong while I was answering. Please try again in a few minutes.",
 	refusal: () => "Sorry, I can't help with that request.",
 	cutOff: () => "_(Answer cut off: it reached the length limit.)_",

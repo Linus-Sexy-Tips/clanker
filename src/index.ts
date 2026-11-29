@@ -7,13 +7,14 @@ import { Access } from "./access.js";
 import { App, customStatus, PERSONALITY_KEY, PRESENCE_KEY } from "./app.js";
 import { ClaudeRunner, createTransport } from "./claude.js";
 import { applyPersonality, ConfigError, type LoadedConfig, loadConfig } from "./config.js";
+import { createExaWebTools } from "./exa.js";
 import { createFluxerClient } from "./fluxer.js";
 import { Guards } from "./guards.js";
 import { createLogger } from "./log.js";
 import { NoticeIds, ReplayCache } from "./replay.js";
 import { Spend } from "./spend.js";
 import { Store } from "./store.js";
-import { type Logger, systemClock } from "./types.js";
+import { type ClaudeTransport, type Logger, type ModelProvider, systemClock } from "./types.js";
 
 const EXIT_CONFIG = 78; // EX_CONFIG
 const EXIT_FATAL = 70; // EX_SOFTWARE
@@ -60,8 +61,11 @@ async function main(): Promise<void> {
 	const ver = version();
 	log.info("starting", {
 		version: ver,
+		provider: config.model.provider,
 		model: config.model.name,
+		proProvider: loaded.pro?.config.model.provider ?? null,
 		pro: loaded.pro?.config.model.name ?? null,
+		webProvider: config.tools.web_search.enabled || config.tools.web_fetch.enabled ? config.tools.provider : null,
 		guilds: Object.keys(config.guilds).length,
 	});
 	if (config.log.level === "debug") {
@@ -86,9 +90,27 @@ async function main(): Promise<void> {
 			customStatus: customStatus(store.getSetting(PRESENCE_KEY), config.presence.custom_status),
 		},
 	});
+	const transports: Partial<Record<ModelProvider, ClaudeTransport>> = {};
+	if (secrets.anthropicApiKey) {
+		transports.anthropic = createTransport(secrets.anthropicApiKey, {
+			provider: "anthropic",
+			log: log.child({ part: "anthropic" }),
+		});
+	}
+	if (secrets.opencodeApiKey) {
+		transports["opencode-go"] = createTransport(secrets.opencodeApiKey, {
+			provider: "opencode-go",
+			version: ver,
+			log: log.child({ part: "opencode-go" }),
+		});
+	}
+	const webTools = secrets.exaApiKey
+		? createExaWebTools(secrets.exaApiKey, { userAgent: `clanker/${ver}`, log: log.child({ part: "exa" }) })
+		: undefined;
 	const runner = new ClaudeRunner({
 		loaded,
-		transport: createTransport(secrets.anthropicApiKey, { log: log.child({ part: "anthropic" }) }),
+		transports,
+		webTools,
 		log: log.child({ part: "claude" }),
 	});
 	const replay = new ReplayCache({

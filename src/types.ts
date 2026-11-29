@@ -203,7 +203,10 @@ export interface FluxerClient extends FluxerApi {
 	destroy(): Promise<void>;
 }
 
-// ---------------------------------------------------------------- Claude side
+// ---------------------------------------------------------------- model side
+
+export type ModelProvider = "anthropic" | "opencode-go";
+export type WebProvider = "anthropic" | "exa";
 
 export type MessageParam = Anthropic.Messages.MessageParam;
 export type ContentBlock = Anthropic.Messages.ContentBlock;
@@ -213,6 +216,10 @@ export type Usage = Anthropic.Messages.Usage;
 export type StreamEvent = Anthropic.Messages.RawMessageStreamEvent;
 export type MessageCreateParams = Anthropic.Messages.MessageCreateParamsStreaming;
 
+export interface StreamRequestOptions {
+	headers?: Record<string, string>;
+}
+
 /** A running stream: events as they arrive, then the final message. */
 export interface ClaudeStream extends AsyncIterable<StreamEvent> {
 	finalMessage(): Promise<ApiMessage>;
@@ -221,15 +228,57 @@ export interface ClaudeStream extends AsyncIterable<StreamEvent> {
 
 /** Thin seam over the SDK so tests can fake the API. */
 export interface ClaudeTransport {
-	stream(params: MessageCreateParams): ClaudeStream;
+	stream(params: MessageCreateParams, opts?: StreamRequestOptions): ClaudeStream;
 }
 
 export type ToolStatus = { tool: "web_search"; query: string } | { tool: "web_fetch"; url: string };
 
+/** One source returned by a client-side web tool (Exa) during a turn. */
+export interface WebSource {
+	id: number;
+	url: string;
+	title: string | null;
+	kind: "search" | "fetch";
+}
+
+/** Cost and token fields attached to `message_delta.usage` by OpenCode Go. */
+export interface OpenCodeUsage {
+	billingSource: string | null;
+	/** Balance charge in USD (0 inside Go limits). */
+	costUsd: number;
+	/** Go allowance consumed in USD (0 outside Go). */
+	allowanceUsd: number;
+	/** Model list price in USD, if reported. */
+	listCostUsd: number | null;
+	/** Billed token breakdown, when reported. */
+	tokens?: {
+		input: number;
+		output: number;
+		reasoning: number;
+		cacheRead: number;
+		cacheWrite5m: number;
+		cacheWrite1h: number;
+	};
+}
+
+/** Provider-reported cost and client-side web tool usage for one API call. */
+export interface CallCostMeta {
+	/** Provider-reported model cost in micro-dollars (e.g. OpenCode Go allowance + balance charge). */
+	reportedCost?: Micros;
+	/** Client-side web searches executed for this call (e.g. Exa). */
+	webSearches?: number;
+	/** Client-side web fetches executed for this call (e.g. Exa). */
+	webFetches?: number;
+	/** Client-side web tool cost in micro-dollars (e.g. Exa). */
+	webCost?: Micros;
+	/** OpenCode Go usage metadata, when present. */
+	opencode?: OpenCodeUsage;
+}
+
 export interface TurnProgress {
 	/** Visible answer text so far (all text blocks concatenated, no citations rendered). */
 	onText(text: string): void;
-	/** A server tool started (with its input once known), or null when it finished. */
+	/** A web tool started (with its input once known), or null when it finished. */
 	onToolStatus(status: ToolStatus | null): void;
 }
 
@@ -237,7 +286,7 @@ export type TurnStop =
 	| "end_turn"
 	| "max_tokens"
 	| "refusal"
-	/** pause_turn continued 3 times and paused again. */
+	/** pause_turn or web tool loop hit its continuation limit. */
 	| "pause_limit"
 	/** Any other stop (stop_sequence, model_context_window_exceeded, a tool call that couldn't be continued). */
 	| "unexpected";
@@ -251,15 +300,22 @@ export interface TurnResult {
 	stop: TurnStop;
 	/** All assistant content blocks, concatenated across continuations, exactly as returned. */
 	content: ContentBlock[];
-	/** The same content split per API call (one entry per pause_turn continuation), for exact replay. */
+	/** The same content split per API call (one entry per continuation), for exact replay. */
 	pieces: ContentBlock[][];
+	/**
+	 * Exact message sequence of this turn when it included client tool results (assistant tool_use,
+	 * user tool_result, assistant answer), for exact replay. Absent when pieces alone are enough.
+	 */
+	history?: MessageParam[];
+	/** Sources returned by client-side web tools during this turn, for inline `[n]` citation resolution. */
+	webSources?: WebSource[];
 	/** Refusal category from stop_details, if any. */
 	refusalCategory: string | null;
 	/** Usage of the last API call (for replay sizing). */
 	lastUsage: Usage | null;
 	/**
-	 * False when the turn had a message of its own between pieces (a stray tool call answered with
-	 * an error), so it can't be replayed as consecutive assistant messages. Absent means true.
+	 * False when the turn had a stray tool call answered with an error, so it shouldn't be replayed.
+	 * Absent means true.
 	 */
 	replayable?: boolean;
 }

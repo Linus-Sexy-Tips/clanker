@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Talking to Claude: request parameters from the config, the SDK transport, error classification,
-// and ClaudeRunner, which streams one answer (with pause_turn and stray tool call continuations) and
-// reports progress.
+// Talking to the model provider (Anthropic API or OpenCode Go): request parameters from the config,
+// the SDK transport, error classification, and ClaudeRunner, which streams one answer (with
+// pause_turn, Exa client web tools, and stray tool call continuations) and reports progress.
 
 import Anthropic, {
 	AnthropicError,
@@ -12,8 +12,10 @@ import Anthropic, {
 	type ClientOptions,
 } from "@anthropic-ai/sdk";
 import type { Config, LoadedConfig, Tier } from "./config.js";
+import { ExaError, type WebTools } from "./exa.js";
 import {
 	type ApiMessage,
+	type CallCostMeta,
 	type ClaudeStream,
 	type ClaudeTransport,
 	type Clock,
@@ -22,17 +24,24 @@ import {
 	type Logger,
 	type MessageCreateParams,
 	type MessageParam,
+	type Micros,
+	type ModelProvider,
+	type OpenCodeUsage,
 	type StreamEvent,
+	type StreamRequestOptions,
 	systemClock,
 	type ToolStatus,
 	type TurnProgress,
 	type TurnResult,
 	type TurnStop,
 	type Usage,
+	type WebSource,
 } from "./types.js";
 
 /** Fixed, so a stray ANTHROPIC_BASE_URL in the environment can't redirect requests. */
 const ANTHROPIC_BASE_URL = "https://api.anthropic.com";
+/** OpenCode Go's Anthropic Messages endpoint, which serves and translates all Go text models. */
+const OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go/anthropic";
 /** Part of the 400 message when a replayed thinking block doesn't match its prefix. */
 const THINKING_MISMATCH_TEXT = "bound to a different conversation";
 /**
@@ -85,20 +94,23 @@ export type ClaudeErrorKind =
 	| "timeout"
 	| "other";
 
-/** A failed call to Claude. `status` is the HTTP status, or null (stream errors, network, timeouts). */
+/** A failed call to the model provider. `status` is the HTTP status, or null (stream errors, network, timeouts). */
 export class ClaudeError extends Error {
 	override name = "ClaudeError";
-	/** Anthropic's request ID, for support requests and logs. */
+	/** Provider's request ID, for support requests and logs. */
 	readonly requestId: string | null;
+	/** Which model provider failed. */
+	readonly provider: ModelProvider;
 
 	constructor(
 		message: string,
 		readonly kind: ClaudeErrorKind,
 		readonly status: number | null,
-		opts: { cause?: unknown; requestId?: string | null } = {},
+		opts: { cause?: unknown; requestId?: string | null; provider?: ModelProvider } = {},
 	) {
 		super(message, opts.cause === undefined ? undefined : { cause: opts.cause });
 		this.requestId = opts.requestId ?? null;
+		this.provider = opts.provider ?? "anthropic";
 	}
 }
 
@@ -129,6 +141,12 @@ function apiErrorKind(
 ): ClaudeErrorKind {
 	if (type === "overloaded_error" || status === 529) return "overloaded";
 	if (type === "billing_error" || status === 402 || code === TIER_CAP_CODE) return "spend_limit";
+	if (type === "EntitlementError") {
+		return /limit|quota|allowance|credit|billing/i.test(message) ? "spend_limit" : "auth";
+	}
+	if (status === 429 && (type === "UsageLimitError" || /usage limit|allowance|quota/i.test(message))) {
+		return "spend_limit";
+	}
 	const invalid = status === 400 || (status === null && type === "invalid_request_error");
 	if (invalid) {
 		if (ACCOUNT_LIMIT_PREFIXES.some((prefix) => message.startsWith(prefix))) return "spend_limit";
@@ -149,37 +167,37 @@ function apiErrorKind(
 }
 
 /** Maps anything thrown by the SDK (or a transport) to a ClaudeError. */
-export function classifyError(err: unknown): ClaudeError {
+export function classifyError(err: unknown, provider: ModelProvider = "anthropic"): ClaudeError {
 	if (err instanceof ClaudeError) return err;
 	// Order matters: the abort and connection errors are APIError subclasses without a status.
 	if (err instanceof APIUserAbortError) {
-		return new ClaudeError("the request was aborted", "other", null, { cause: err });
+		return new ClaudeError("the request was aborted", "other", null, { cause: err, provider });
 	}
 	if (err instanceof APIConnectionTimeoutError) {
-		return new ClaudeError("the API didn't respond in time", "timeout", null, { cause: err });
+		return new ClaudeError("the API didn't respond in time", "timeout", null, { cause: err, provider });
 	}
 	if (err instanceof APIConnectionError) {
-		return new ClaudeError(`can't reach the API: ${err.message}`, "network", null, { cause: err });
+		return new ClaudeError(`can't reach the API: ${err.message}`, "network", null, { cause: err, provider });
 	}
 	if (err instanceof APIError) {
 		const status = err.status ?? null;
 		const body = errorBody(err.error);
 		const message = body.message ?? err.message;
 		const kind = apiErrorKind(status, err.type ?? body.type, message, body.code);
-		return new ClaudeError(message, kind, status, { cause: err, requestId: err.requestID ?? null });
+		return new ClaudeError(message, kind, status, { cause: err, requestId: err.requestID ?? null, provider });
 	}
 	if (err instanceof AnthropicError) {
 		// The SDK wraps errors from reading the response body (a dropped connection, an event that
 		// isn't JSON) with a cause.
 		if (err.cause instanceof SyntaxError) {
 			// V8's JSON.parse messages quote the input, which can be answer text: keep it out of logs.
-			return new ClaudeError("the API sent an event that isn't valid JSON", "network", null, { cause: err });
+			return new ClaudeError("the API sent an event that isn't valid JSON", "network", null, { cause: err, provider });
 		}
 		const kind = err.cause === undefined ? "other" : "network";
-		return new ClaudeError(err.message, kind, null, { cause: err });
+		return new ClaudeError(err.message, kind, null, { cause: err, provider });
 	}
 	const message = err instanceof Error ? err.message : String(err);
-	return new ClaudeError(message, "other", null, { cause: err });
+	return new ClaudeError(message, "other", null, { cause: err, provider });
 }
 
 /**
@@ -246,6 +264,35 @@ function webFetchTool(t: Config["tools"]["web_fetch"]): WebFetchTool {
 	};
 }
 
+function exaWebSearchTool(): Anthropic.Messages.Tool {
+	return {
+		name: "web_search",
+		description:
+			"Search the web for up-to-date information. Returns numbered results with titles, URLs, and relevant snippets.",
+		input_schema: {
+			type: "object",
+			properties: {
+				query: { type: "string", description: "The search query." },
+			},
+			required: ["query"],
+		},
+	};
+}
+
+function exaWebFetchTool(): Anthropic.Messages.Tool {
+	return {
+		name: "web_fetch",
+		description: "Fetch and read the text content of a web page by URL.",
+		input_schema: {
+			type: "object",
+			properties: {
+				url: { type: "string", description: "The http:// or https:// URL to fetch." },
+			},
+			required: ["url"],
+		},
+	};
+}
+
 /**
  * The request body for one call. Built the same way every time (fixed key order) so the cached
  * prefix stays byte-identical across requests.
@@ -253,8 +300,13 @@ function webFetchTool(t: Config["tools"]["web_fetch"]): WebFetchTool {
 export function buildParams(tier: Tier, messages: MessageParam[]): MessageCreateParams {
 	const { config } = tier;
 	const tools: Anthropic.Messages.ToolUnion[] = [];
-	if (config.tools.web_search.enabled) tools.push(webSearchTool(config.tools.web_search));
-	if (config.tools.web_fetch.enabled) tools.push(webFetchTool(config.tools.web_fetch));
+	if (config.tools.provider === "exa") {
+		if (config.tools.web_search.enabled) tools.push(exaWebSearchTool());
+		if (config.tools.web_fetch.enabled) tools.push(exaWebFetchTool());
+	} else {
+		if (config.tools.web_search.enabled) tools.push(webSearchTool(config.tools.web_search));
+		if (config.tools.web_fetch.enabled) tools.push(webFetchTool(config.tools.web_fetch));
+	}
 
 	return {
 		model: config.model.name,
@@ -279,6 +331,10 @@ export function buildParams(tier: Tier, messages: MessageParam[]): MessageCreate
 // ---------------------------------------------------------------- transport
 
 export interface TransportOptions {
+	/** Which provider this transport targets. Default "anthropic". */
+	provider?: ModelProvider;
+	/** Bot version for the User-Agent header (used by OpenCode Go). */
+	version?: string;
 	/** SDK retries before the response starts (408, 409, 429, 5xx, connection errors). Default 2. */
 	maxRetries?: number;
 	/** SDK timeout until response headers arrive, per attempt. Default 60 s. */
@@ -308,14 +364,29 @@ function sdkLogger(log: Logger | undefined): SdkLogger {
 	return { error: forward("error"), warn: forward("warn"), info: forward("info"), debug: forward("debug") };
 }
 
-/** The real transport: the SDK's streaming helper on the non-beta Messages API. */
+/** The real transport: the SDK's streaming helper on the Anthropic Messages API or OpenCode Go. */
 export function createTransport(apiKey: string, opts: TransportOptions = {}): ClaudeTransport {
-	// The SDK treats "" as a given key and would fail every request with a 401.
-	if (!apiKey) throw new Error("createTransport: the Anthropic API key is empty");
+	const provider = opts.provider ?? "anthropic";
+	if (!apiKey) {
+		throw new Error(
+			provider === "opencode-go"
+				? "createTransport: the OpenCode API key is empty"
+				: "createTransport: the Anthropic API key is empty",
+		);
+	}
 	const client = new Anthropic({
 		// Passed explicitly, so the SDK reads no other credential from the environment or disk.
-		apiKey,
-		baseURL: ANTHROPIC_BASE_URL,
+		...(provider === "opencode-go"
+			? {
+					apiKey: null,
+					authToken: apiKey,
+					baseURL: OPENCODE_GO_BASE_URL,
+					defaultHeaders: { "user-agent": `clanker/${opts.version ?? "0.0.0"}` },
+				}
+			: {
+					apiKey,
+					baseURL: ANTHROPIC_BASE_URL,
+				}),
 		maxRetries: opts.maxRetries ?? 2,
 		timeout: opts.timeoutMs ?? 60_000,
 		// No tracing spans (they can carry message content) and no request logging from ANTHROPIC_LOG.
@@ -325,8 +396,10 @@ export function createTransport(apiKey: string, opts: TransportOptions = {}): Cl
 		...(opts.fetch ? { fetch: opts.fetch } : {}),
 	});
 	return {
-		stream(params: MessageCreateParams): ClaudeStream {
-			const stream = client.messages.stream(params);
+		stream(params: MessageCreateParams, reqOpts?: StreamRequestOptions): ClaudeStream {
+			const stream = reqOpts?.headers
+				? client.messages.stream(params, { headers: reqOpts.headers })
+				: client.messages.stream(params);
 			// Errors reach the runner through iteration and finalMessage(). Without a listener the SDK
 			// would also raise an unhandled rejection once nobody iterates any more (after a timeout).
 			stream.on("error", () => {});
@@ -340,15 +413,31 @@ export function createTransport(apiKey: string, opts: TransportOptions = {}): Cl
 
 export interface RunHooks {
 	progress: TurnProgress;
-	/** Exactly once per started API call, success or failure (null = no usage known). `model` answered the call. */
-	onCallEnd(usage: Usage | null, model: string): void;
+	/**
+	 * Exactly once per started API call, success or failure (null = no usage known).
+	 * `model` answered the call. `meta` is passed when provider-reported cost or Exa web tool
+	 * usage is present.
+	 */
+	onCallEnd(usage: Usage | null, model: string, meta?: CallCostMeta): void;
+	/** Called when an Exa web search or fetch fails at the API level (for owner auth/billing alerts). */
+	onWebToolError?(err: ExaError): void;
+}
+
+export interface RunOptions {
+	/** Stable conversation session ID sent as `x-opencode-session` on OpenCode Go requests. */
+	sessionId?: string;
 }
 
 export interface RunnerOptions {
 	loaded: LoadedConfig;
-	transport: ClaudeTransport;
+	/** Single transport (used for any provider not listed in `transports`). */
+	transport?: ClaudeTransport;
+	/** Per-provider transports when Anthropic and OpenCode Go are both in use. */
+	transports?: Partial<Record<ModelProvider, ClaudeTransport>>;
+	/** Client-side web search/fetch implementation (Exa), used when `tools.provider = "exa"`. */
+	webTools?: WebTools;
 	log: Logger;
-	/** pause_turn continuations per turn. Default 3. */
+	/** Non-web continuations per turn (pause_turn, stray or over-limit tool calls). Default 3. */
 	maxContinuations?: number;
 	/** Overall time limit of one API call, from request to final event. Default: callDeadlineMs(tier config). */
 	deadlineMs?: number;
@@ -374,9 +463,56 @@ function mergeUsage(usage: Usage, delta: MessageDeltaUsage): Usage {
 	};
 }
 
-/** What one API call has shown so far, for the accounting of calls that fail. */
+function nonNeg(v: unknown): number | null {
+	return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+/**
+ * Extracts OpenCode Go's `cost` and `opencode` metadata from a `message_delta` usage object.
+ * The Anthropic SDK strips unknown fields from `finalMessage().usage`, so we read them from the raw event.
+ */
+export function parseOpenCodeUsage(rawUsage: unknown): OpenCodeUsage | null {
+	if (typeof rawUsage !== "object" || rawUsage === null) return null;
+	const u = rawUsage as { cost?: unknown; opencode?: unknown };
+	if (typeof u.opencode !== "object" || u.opencode === null) return null;
+	const oc = u.opencode as {
+		billing_source?: unknown;
+		list_cost?: unknown;
+		allowance?: unknown;
+		tokens?: unknown;
+	};
+	const costUsd = nonNeg(u.cost) ?? 0;
+	const allowanceUsd = nonNeg(oc.allowance) ?? 0;
+	const listCostUsd = nonNeg(oc.list_cost);
+	const billingSource = str(oc.billing_source);
+	let tokens: OpenCodeUsage["tokens"];
+	if (typeof oc.tokens === "object" && oc.tokens !== null) {
+		const t = oc.tokens as Record<string, unknown>;
+		const input = nonNeg(t.input);
+		const output = nonNeg(t.output);
+		if (input !== null && output !== null) {
+			tokens = {
+				input,
+				output,
+				reasoning: nonNeg(t.reasoning) ?? 0,
+				cacheRead: nonNeg(t.cache_read) ?? 0,
+				cacheWrite5m: nonNeg(t.cache_write_5m) ?? 0,
+				cacheWrite1h: nonNeg(t.cache_write_1h) ?? 0,
+			};
+		}
+	}
+	return { billingSource, costUsd, allowanceUsd, listCostUsd, ...(tokens ? { tokens } : {}) };
+}
+
+function reportedMicros(oc: OpenCodeUsage): Micros {
+	const total = oc.costUsd + oc.allowanceUsd;
+	return total === 0 ? 0 : Math.ceil(total * 1_000_000 - 1e-6);
+}
+
+/** What one API call has shown so far, for the accounting of calls that fail or carry OpenCode metadata. */
 class CallState {
 	usage: Usage | null = null;
+	opencode: OpenCodeUsage | null = null;
 	contentStarted = false;
 	/** message_stop arrived: the stream delivered the whole message. */
 	complete = false;
@@ -389,11 +525,18 @@ class CallState {
 			this.usage = { ...event.message.usage };
 		} else if (event.type === "content_block_start") {
 			this.contentStarted = true;
-		} else if (event.type === "message_delta" && this.usage) {
-			this.usage = mergeUsage(this.usage, event.usage);
+		} else if (event.type === "message_delta") {
+			if (this.usage) this.usage = mergeUsage(this.usage, event.usage);
+			const oc = parseOpenCodeUsage(event.usage);
+			if (oc) this.opencode = oc;
 		} else if (event.type === "message_stop") {
 			this.complete = true;
 		}
+	}
+
+	callMeta(): CallCostMeta | undefined {
+		if (!this.opencode) return undefined;
+		return { reportedCost: reportedMicros(this.opencode), opencode: this.opencode };
 	}
 }
 
@@ -435,6 +578,7 @@ class ProgressTracker {
 	constructor(
 		private readonly progress: TurnProgress,
 		private readonly log: Logger,
+		private readonly clientWebTools = false,
 	) {}
 
 	startCall(): void {
@@ -446,6 +590,18 @@ class ProgressTracker {
 		this.earlier += this.current;
 		this.current = "";
 		this.tools.clear();
+	}
+
+	/** Shows or clears a tool status line during client-side tool execution (Exa). */
+	setToolStatus(status: ToolStatus | null): void {
+		if (status === null) {
+			if (this.shownToolId === null) return;
+			this.shownToolId = null;
+			this.call(() => this.progress.onToolStatus(null));
+			return;
+		}
+		this.shownToolId = "client";
+		this.call(() => this.progress.onToolStatus(status));
 	}
 
 	/** Clears a status that's still shown when the turn ends (for example a tool cut off by max_tokens). */
@@ -484,6 +640,13 @@ class ProgressTracker {
 					this.report(pending, block.input);
 				}
 				break;
+			case "tool_use":
+				if (this.clientWebTools && (block.name === "web_search" || block.name === "web_fetch")) {
+					const pending: PendingTool = { id: block.id, name: block.name, json: "", reported: false };
+					this.tools.set(index, pending);
+					this.report(pending, block.input);
+				}
+				break;
 			case "web_search_tool_result":
 			case "web_fetch_tool_result":
 				if (block.tool_use_id === this.shownToolId) {
@@ -505,7 +668,7 @@ class ProgressTracker {
 		const pending = this.tools.get(index);
 		if (pending && !pending.reported) {
 			this.report(pending, parseJson(pending.json));
-			if (!pending.reported) this.log.debug("server tool input has no query or URL", { tool: pending.name });
+			if (!pending.reported) this.log.debug("web tool input has no query or URL", { tool: pending.name });
 		}
 		this.tools.delete(index);
 	}
@@ -544,20 +707,29 @@ class ProgressTracker {
 
 type Attempt = { ok: true; message: ApiMessage; call: CallState } | { ok: false; error: ClaudeError; call: CallState };
 
+interface CompletedCall {
+	message: ApiMessage;
+	meta: CallCostMeta | undefined;
+	durationMs: number;
+}
+
 function turnResult(stop: TurnStop, pieces: ContentBlock[][], lastUsage: Usage): TurnResult {
 	return { stop, content: pieces.flat(), pieces, refusalCategory: null, lastUsage };
 }
 
-/** Error results for client tool calls; Clanker has none, so any such call is to a tool that doesn't exist. */
+/** Error result for an unknown or disabled client tool call. */
+function strayToolResult(block: Anthropic.Messages.ToolUseBlock): ContentBlockParam {
+	return {
+		type: "tool_result",
+		tool_use_id: block.id,
+		is_error: true,
+		content: `There is no "${block.name}" tool here. Use web_search or web_fetch if you still need to look something up, or answer with what you have.`,
+	};
+}
+
+/** Error results for client tool calls when Clanker defines no client tools. */
 function strayToolResults(content: ContentBlock[]): ContentBlockParam[] {
-	return content
-		.filter((b): b is Anthropic.Messages.ToolUseBlock => b.type === "tool_use")
-		.map((b) => ({
-			type: "tool_result",
-			tool_use_id: b.id,
-			is_error: true,
-			content: `There is no "${b.name}" tool here. Use web_search or web_fetch if you still need to look something up, or answer with what you have.`,
-		}));
+	return content.filter((b): b is Anthropic.Messages.ToolUseBlock => b.type === "tool_use").map(strayToolResult);
 }
 
 /** Block types (and tool names) of a response, for logs; never any text. */
@@ -565,10 +737,55 @@ function blockSummary(content: ContentBlock[]): string[] {
 	return content.map((b) => ("name" in b && typeof b.name === "string" ? `${b.type}:${b.name}` : b.type));
 }
 
-/** Streams one answer from Claude, continuing paused turns, and reports progress on the way. */
+/** Turn-local registry of Exa URLs, assigning consistent `[n]` IDs across search and fetch calls. */
+class WebSourceRegistry {
+	readonly sources: WebSource[] = [];
+	private readonly byUrl = new Map<string, WebSource>();
+
+	register(url: string, title: string | null, kind: "search" | "fetch"): number {
+		const existing = this.byUrl.get(url);
+		if (existing) {
+			if (!existing.title && title) existing.title = title;
+			if (kind === "fetch") existing.kind = "fetch";
+			return existing.id;
+		}
+		const entry: WebSource = { id: this.sources.length + 1, url, title, kind };
+		this.sources.push(entry);
+		this.byUrl.set(url, entry);
+		return entry.id;
+	}
+}
+
+function readStringArg(input: unknown, key: string): string | null {
+	if (typeof input !== "object" || input === null) return null;
+	const value = (input as Record<string, unknown>)[key];
+	return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
+}
+
+function mergeCallMeta(
+	base: CallCostMeta | undefined,
+	web: { webSearches: number; webFetches: number; webCost: Micros },
+): CallCostMeta | undefined {
+	if (web.webSearches === 0 && web.webFetches === 0 && web.webCost === 0) return base;
+	return {
+		...base,
+		webSearches: (base?.webSearches ?? 0) + web.webSearches,
+		webFetches: (base?.webFetches ?? 0) + web.webFetches,
+		webCost: (base?.webCost ?? 0) + web.webCost,
+	};
+}
+
+function notifyCallEnd(hooks: RunHooks, usage: Usage | null, model: string, meta: CallCostMeta | undefined): void {
+	if (meta) hooks.onCallEnd(usage, model, meta);
+	else hooks.onCallEnd(usage, model);
+}
+
+/** Streams one answer from the model provider, handling continuations and client web tools. */
 export class ClaudeRunner {
 	private readonly loaded: LoadedConfig;
-	private readonly transport: ClaudeTransport;
+	private readonly transport: ClaudeTransport | undefined;
+	private readonly transports: Partial<Record<ModelProvider, ClaudeTransport>>;
+	private readonly webTools: WebTools | undefined;
 	private readonly log: Logger;
 	private readonly clock: Clock;
 	private readonly maxContinuations: number;
@@ -579,6 +796,8 @@ export class ClaudeRunner {
 	constructor(opts: RunnerOptions) {
 		this.loaded = opts.loaded;
 		this.transport = opts.transport;
+		this.transports = opts.transports ?? {};
+		this.webTools = opts.webTools;
 		this.log = opts.log;
 		this.clock = opts.clock ?? systemClock;
 		this.maxContinuations = opts.maxContinuations ?? DEFAULT_MAX_CONTINUATIONS;
@@ -586,44 +805,138 @@ export class ClaudeRunner {
 		this.retryDelayMs = opts.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 	}
 
+	private transportFor(provider: ModelProvider): ClaudeTransport {
+		const t = this.transports[provider] ?? this.transport;
+		if (!t) throw new Error(`ClaudeRunner: no transport configured for provider "${provider}"`);
+		return t;
+	}
+
 	/**
 	 * Runs one turn with the tier's model and budgets (default: the standard tier). `messages` must
 	 * end with the user turn; it isn't modified. Throws ClaudeError.
 	 */
-	async run(messages: MessageParam[], hooks: RunHooks, tier: Tier = this.loaded): Promise<TurnResult> {
-		const progress = new ProgressTracker(hooks.progress, this.log);
+	async run(
+		messages: MessageParam[],
+		hooks: RunHooks,
+		tier: Tier = this.loaded,
+		opts: RunOptions = {},
+	): Promise<TurnResult> {
+		const exaMode = tier.config.tools.provider === "exa" && this.webTools !== undefined;
+		const progress = new ProgressTracker(hooks.progress, this.log, exaMode);
 		const pieces: ContentBlock[][] = [];
+		const turnMessages: MessageParam[] = [];
+		const webSources = new WebSourceRegistry();
+		const maxWebRounds =
+			(tier.config.tools.web_search.enabled ? tier.config.tools.web_search.max_uses : 0) +
+			(tier.config.tools.web_fetch.enabled ? tier.config.tools.web_fetch.max_uses : 0);
+		const webState = { searchesUsed: 0, fetchesUsed: 0 };
 		let conversation = messages;
 		let container: string | null = null;
 		let replayable = true;
+		let hasToolResults = false;
+		let nonWebContinuations = 0;
+
+		const decorate = (r: TurnResult): TurnResult => ({
+			...r,
+			...(hasToolResults ? { history: turnMessages } : {}),
+			...(webSources.sources.length > 0 ? { webSources: webSources.sources } : {}),
+			...(replayable ? {} : { replayable }),
+		});
+
 		try {
-			for (let continuation = 0; ; continuation++) {
-				const message = await this.call(tier, conversation, container, progress, hooks);
+			for (let round = 0; ; round++) {
+				const completed = await this.call(tier, conversation, container, progress, hooks, opts.sessionId);
+				const { message } = completed;
 				pieces.push(message.content);
 				const stop = message.stop_reason;
-				if (stop !== "pause_turn" && stop !== "tool_use") return this.result(message, pieces, replayable);
+
+				if (stop !== "pause_turn" && stop !== "tool_use") {
+					notifyCallEnd(hooks, message.usage, message.model, completed.meta);
+					this.logCall(tier.config.model.provider, message, completed.durationMs, completed.meta);
+					turnMessages.push({ role: "assistant", content: message.content });
+					return this.result(
+						message,
+						pieces,
+						replayable,
+						hasToolResults ? turnMessages : undefined,
+						webSources.sources,
+					);
+				}
+
+				// Client-side Exa web tools: execute web_search and web_fetch tool_use blocks locally.
+				if (stop === "tool_use" && exaMode && this.webTools) {
+					const toolBlocks = message.content.filter((b): b is Anthropic.Messages.ToolUseBlock => b.type === "tool_use");
+					if (toolBlocks.length > 0) {
+						const webCall = { webSearches: 0, webFetches: 0, webCost: 0 as Micros };
+						let toolResults: ContentBlockParam[] = [];
+						let ranWebTool = false;
+						let hitWebLimit = false;
+						let hadStray = false;
+						try {
+							const exec = await this.runExaTools(
+								toolBlocks,
+								tier.config,
+								this.webTools,
+								webState,
+								webSources,
+								webCall,
+								progress,
+								hooks,
+							);
+							toolResults = exec.results;
+							ranWebTool = exec.ranWebTool;
+							hitWebLimit = exec.hitWebLimit;
+							hadStray = exec.hadStray;
+						} finally {
+							progress.setToolStatus(null);
+							const fullMeta = mergeCallMeta(completed.meta, webCall);
+							notifyCallEnd(hooks, message.usage, message.model, fullMeta);
+							this.logCall(tier.config.model.provider, message, completed.durationMs, fullMeta);
+						}
+						if (hadStray) {
+							replayable = false;
+							this.log.warn("tool_use stop; answering stray tool calls with an error", {
+								blocks: blockSummary(message.content),
+							});
+						}
+						if (!ranWebTool) nonWebContinuations++;
+						if (nonWebContinuations > this.maxContinuations || round >= maxWebRounds + this.maxContinuations) {
+							return decorate(turnResult(hitWebLimit ? "pause_limit" : "unexpected", pieces, message.usage));
+						}
+						const assistantMsg: MessageParam = { role: "assistant", content: message.content };
+						const resultMsg: MessageParam = { role: "user", content: toolResults };
+						conversation = [...conversation, assistantMsg, resultMsg];
+						turnMessages.push(assistantMsg, resultMsg);
+						hasToolResults = true;
+						container = message.container?.id ?? container;
+						continue;
+					}
+				}
+
+				// pause_turn, or stray tool_use when no client tools are configured (or a tool_use stop with no blocks).
+				notifyCallEnd(hooks, message.usage, message.model, completed.meta);
+				this.logCall(tier.config.model.provider, message, completed.durationMs, completed.meta);
 
 				const stray = stop === "tool_use" ? strayToolResults(message.content) : null;
 				if (stop === "tool_use") {
-					// Clanker defines no client tools, so this is a call to a tool that doesn't exist here.
 					this.log.warn("tool_use stop; answering stray tool calls with an error", {
 						blocks: blockSummary(message.content),
 						stray: stray?.length ?? 0,
 					});
 				}
-				if (continuation >= this.maxContinuations) {
-					const limited = turnResult(stop === "pause_turn" ? "pause_limit" : "unexpected", pieces, message.usage);
-					return replayable ? limited : { ...limited, replayable };
+				nonWebContinuations++;
+				if (nonWebContinuations > this.maxContinuations) {
+					return decorate(turnResult(stop === "pause_turn" ? "pause_limit" : "unexpected", pieces, message.usage));
 				}
-				// The paused content goes back unchanged as the last message; the API picks up from there.
-				conversation = [...conversation, { role: "assistant", content: message.content }];
-				// Stray calls get an error result, so the model answers without them. Any web call that
-				// waited on them runs at the start of the next request.
+				const assistantMsg: MessageParam = { role: "assistant", content: message.content };
+				conversation = [...conversation, assistantMsg];
+				turnMessages.push(assistantMsg);
 				if (stray && stray.length > 0) {
-					conversation = [...conversation, { role: "user", content: stray }];
+					const resultMsg: MessageParam = { role: "user", content: stray };
+					conversation = [...conversation, resultMsg];
+					turnMessages.push(resultMsg);
 					replayable = false;
 				}
-				// So does the code-execution container, if the paused call had one (not expected with direct tool calls).
 				container = message.container?.id ?? container;
 			}
 		} finally {
@@ -631,8 +944,155 @@ export class ClaudeRunner {
 		}
 	}
 
-	private result(message: ApiMessage, pieces: ContentBlock[][], replayable: boolean): TurnResult {
-		const done = (r: TurnResult): TurnResult => (replayable ? r : { ...r, replayable });
+	private async runExaTools(
+		blocks: readonly Anthropic.Messages.ToolUseBlock[],
+		config: Config,
+		webTools: WebTools,
+		state: { searchesUsed: number; fetchesUsed: number },
+		registry: WebSourceRegistry,
+		callTotals: { webSearches: number; webFetches: number; webCost: Micros },
+		progress: ProgressTracker,
+		hooks: RunHooks,
+	): Promise<{ results: ContentBlockParam[]; ranWebTool: boolean; hitWebLimit: boolean; hadStray: boolean }> {
+		const results: ContentBlockParam[] = [];
+		let ranWebTool = false;
+		let hitWebLimit = false;
+		let hadStray = false;
+		const { web_search: searchCfg, web_fetch: fetchCfg } = config.tools;
+
+		for (const block of blocks) {
+			if (block.name === "web_search" && searchCfg.enabled) {
+				if (state.searchesUsed >= searchCfg.max_uses) {
+					hitWebLimit = true;
+					results.push({
+						type: "tool_result",
+						tool_use_id: block.id,
+						is_error: true,
+						content: "Web search limit reached for this answer. Answer with what you have.",
+					});
+					continue;
+				}
+				const query = readStringArg(block.input, "query");
+				if (!query) {
+					results.push({
+						type: "tool_result",
+						tool_use_id: block.id,
+						is_error: true,
+						content: "web_search requires a non-empty query string.",
+					});
+					continue;
+				}
+				state.searchesUsed++;
+				ranWebTool = true;
+				progress.setToolStatus({ tool: "web_search", query });
+				try {
+					const res = await webTools.search(query, {
+						allowedDomains: searchCfg.allowed_domains,
+						blockedDomains: searchCfg.blocked_domains,
+						country: searchCfg.user_location?.country,
+					});
+					callTotals.webSearches++;
+					callTotals.webCost += res.cost;
+					if (res.results.length === 0) {
+						results.push({ type: "tool_result", tool_use_id: block.id, content: "No search results found." });
+					} else {
+						const formatted = res.results.map((item) => {
+							const id = registry.register(item.url, item.title, "search");
+							const header = `[${id}] ${item.title ?? item.url} — ${item.url}${item.publishedDate ? ` (${item.publishedDate})` : ""}`;
+							return item.snippet ? `${header}\n${item.snippet}` : header;
+						});
+						results.push({ type: "tool_result", tool_use_id: block.id, content: formatted.join("\n\n") });
+					}
+				} catch (err) {
+					if (err instanceof ExaError) {
+						this.log.warn("exa search failed", { kind: err.kind, status: err.status, requestId: err.requestId });
+						hooks.onWebToolError?.(err);
+					} else {
+						this.log.warn("exa search failed", { err });
+					}
+					results.push({
+						type: "tool_result",
+						tool_use_id: block.id,
+						is_error: true,
+						content: "Web search failed right now. Answer with what you have or try again.",
+					});
+				}
+			} else if (block.name === "web_fetch" && fetchCfg.enabled) {
+				if (state.fetchesUsed >= fetchCfg.max_uses) {
+					hitWebLimit = true;
+					results.push({
+						type: "tool_result",
+						tool_use_id: block.id,
+						is_error: true,
+						content: "Web fetch limit reached for this answer. Answer with what you have.",
+					});
+					continue;
+				}
+				const url = readStringArg(block.input, "url");
+				if (!url) {
+					results.push({
+						type: "tool_result",
+						tool_use_id: block.id,
+						is_error: true,
+						content: "web_fetch requires a non-empty url string.",
+					});
+					continue;
+				}
+				state.fetchesUsed++;
+				ranWebTool = true;
+				progress.setToolStatus({ tool: "web_fetch", url });
+				try {
+					const res = await webTools.fetch(url, {
+						maxContentTokens: fetchCfg.max_content_tokens,
+						allowedDomains: fetchCfg.allowed_domains,
+						blockedDomains: fetchCfg.blocked_domains,
+					});
+					callTotals.webCost += res.cost;
+					if (!res.ok) {
+						results.push({ type: "tool_result", tool_use_id: block.id, is_error: true, content: res.error });
+					} else {
+						callTotals.webFetches++;
+						const header = fetchCfg.citations
+							? `[${registry.register(res.url, res.title, "fetch")}] ${res.title ?? res.url} — ${res.url}`
+							: `${res.title ?? res.url} — ${res.url}`;
+						results.push({ type: "tool_result", tool_use_id: block.id, content: `${header}\n\n${res.text}` });
+					}
+				} catch (err) {
+					if (err instanceof ExaError) {
+						this.log.warn("exa fetch failed", { kind: err.kind, status: err.status, requestId: err.requestId });
+						hooks.onWebToolError?.(err);
+					} else {
+						this.log.warn("exa fetch failed", { err });
+					}
+					results.push({
+						type: "tool_result",
+						tool_use_id: block.id,
+						is_error: true,
+						content: "Web fetch failed right now. Answer without this page.",
+					});
+				}
+			} else {
+				hadStray = true;
+				results.push(strayToolResult(block));
+			}
+		}
+
+		return { results, ranWebTool, hitWebLimit, hadStray };
+	}
+
+	private result(
+		message: ApiMessage,
+		pieces: ContentBlock[][],
+		replayable: boolean,
+		history: MessageParam[] | undefined,
+		webSources: WebSource[],
+	): TurnResult {
+		const done = (r: TurnResult): TurnResult => ({
+			...r,
+			...(history ? { history } : {}),
+			...(webSources.length > 0 ? { webSources } : {}),
+			...(replayable ? {} : { replayable }),
+		});
 		switch (message.stop_reason) {
 			case "end_turn":
 				return done(turnResult("end_turn", pieces, message.usage));
@@ -664,28 +1124,32 @@ export class ClaudeRunner {
 		container: string | null,
 		progress: ProgressTracker,
 		hooks: RunHooks,
-	): Promise<ApiMessage> {
+		sessionId?: string,
+	): Promise<CompletedCall> {
+		const provider = tier.config.model.provider;
+		const transport = this.transportFor(provider);
 		const base = buildParams(tier, messages);
 		const deadlineMs = this.fixedDeadlineMs ?? callDeadlineMs(tier.config);
 		const params: MessageCreateParams = container ? { ...base, container } : base;
+		const reqOpts: StreamRequestOptions | undefined =
+			provider === "opencode-go" && sessionId ? { headers: { "x-opencode-session": sessionId } } : undefined;
 		for (let attempt = 1; ; attempt++) {
 			const started = this.clock.now();
 			progress.startCall();
-			const outcome = await this.attempt(params, progress, deadlineMs);
+			const outcome = await this.attempt(transport, provider, params, reqOpts, progress, deadlineMs);
 			const durationMs = this.clock.now() - started;
 			const { call } = outcome;
 
 			if (outcome.ok) {
-				hooks.onCallEnd(outcome.message.usage, outcome.message.model);
 				progress.endCall();
-				this.logCall(outcome.message, durationMs);
-				return outcome.message;
+				return { message: outcome.message, meta: call.callMeta(), durationMs };
 			}
 
-			hooks.onCallEnd(call.usage, call.model);
+			notifyCallEnd(hooks, call.usage, call.model, call.callMeta());
 			const { error } = outcome;
 			const retry = attempt === 1 && !call.contentStarted && isRetryable(error);
 			this.log.warn("claude call failed", {
+				provider,
 				model: call.model,
 				kind: error.kind,
 				status: error.status,
@@ -701,29 +1165,36 @@ export class ClaudeRunner {
 	}
 
 	/** Streams one request under the deadline. Never throws; the caller does the accounting. */
-	private async attempt(params: MessageCreateParams, progress: ProgressTracker, deadlineMs: number): Promise<Attempt> {
+	private async attempt(
+		transport: ClaudeTransport,
+		provider: ModelProvider,
+		params: MessageCreateParams,
+		reqOpts: StreamRequestOptions | undefined,
+		progress: ProgressTracker,
+		deadlineMs: number,
+	): Promise<Attempt> {
 		const call = new CallState(params.model);
 		let stream: ClaudeStream | undefined;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let timedOut = false;
 		try {
-			const s = this.transport.stream(params);
+			const s = reqOpts ? transport.stream(params, reqOpts) : transport.stream(params);
 			stream = s;
 			// Racing the deadline (not just aborting) also covers a stream that ignores abort().
 			const deadline = new Promise<never>((_resolve, reject) => {
 				timer = setTimeout(() => {
 					timedOut = true;
 					s.abort();
-					reject(new ClaudeError(`no complete answer within ${deadlineMs / 1000} s`, "timeout", null));
+					reject(new ClaudeError(`no complete answer within ${deadlineMs / 1000} s`, "timeout", null, { provider }));
 				}, deadlineMs);
 			});
 			// Events that still arrive after the deadline are ignored.
-			const consuming = this.consume(s, call, progress, () => timedOut);
+			const consuming = this.consume(s, provider, call, progress, () => timedOut);
 			const message = await Promise.race([consuming, deadline]);
 			return { ok: true, message, call };
 		} catch (err) {
 			stream?.abort();
-			return { ok: false, error: classifyError(err), call };
+			return { ok: false, error: classifyError(err, provider), call };
 		} finally {
 			clearTimeout(timer);
 		}
@@ -731,6 +1202,7 @@ export class ClaudeRunner {
 
 	private async consume(
 		stream: ClaudeStream,
+		provider: ModelProvider,
 		call: CallState,
 		progress: ProgressTracker,
 		stopped: () => boolean,
@@ -746,26 +1218,43 @@ export class ClaudeRunner {
 			message = await stream.finalMessage();
 		} catch (err) {
 			// A body that just stopped (a proxy or the server closing early) is a dropped connection.
-			if (!call.complete && isBareSdkError(err)) throw new ClaudeError(ENDED_EARLY, "network", null, { cause: err });
+			if (!call.complete && isBareSdkError(err)) {
+				throw new ClaudeError(ENDED_EARLY, "network", null, { cause: err, provider });
+			}
 			throw err;
 		}
 		// Not seen with the SDK (it only completes a message at message_stop); guards other transports.
-		if (message.stop_reason === null) throw new ClaudeError(ENDED_EARLY, "network", null);
+		if (message.stop_reason === null) throw new ClaudeError(ENDED_EARLY, "network", null, { provider });
 		return message;
 	}
 
-	private logCall(message: ApiMessage, durationMs: number): void {
+	private logCall(
+		provider: ModelProvider,
+		message: ApiMessage,
+		durationMs: number,
+		meta: CallCostMeta | undefined,
+	): void {
 		const u = message.usage;
+		const oc = meta?.opencode;
+		const ocTokens = oc?.tokens;
 		this.log.info("claude call", {
+			provider,
 			model: message.model,
 			messageId: message.id,
 			stopReason: message.stop_reason,
-			inputTokens: u.input_tokens,
-			outputTokens: u.output_tokens,
-			cacheReadTokens: u.cache_read_input_tokens ?? 0,
-			cacheWriteTokens: u.cache_creation_input_tokens ?? 0,
-			webSearches: u.server_tool_use?.web_search_requests ?? 0,
-			webFetches: u.server_tool_use?.web_fetch_requests ?? 0,
+			inputTokens: ocTokens ? ocTokens.input : u.input_tokens,
+			outputTokens: ocTokens ? ocTokens.output : u.output_tokens,
+			cacheReadTokens: ocTokens ? ocTokens.cacheRead : (u.cache_read_input_tokens ?? 0),
+			cacheWriteTokens: ocTokens ? ocTokens.cacheWrite5m + ocTokens.cacheWrite1h : (u.cache_creation_input_tokens ?? 0),
+			webSearches: (u.server_tool_use?.web_search_requests ?? 0) + (meta?.webSearches ?? 0),
+			webFetches: (u.server_tool_use?.web_fetch_requests ?? 0) + (meta?.webFetches ?? 0),
+			...(oc
+				? {
+						billingSource: oc.billingSource,
+						allowanceUsd: oc.allowanceUsd,
+						listCostUsd: oc.listCostUsd,
+					}
+				: {}),
 			...(message.stop_details ? { refusalCategory: message.stop_details.category } : {}),
 			durationMs,
 		});

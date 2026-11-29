@@ -6,6 +6,7 @@ import {
 	type ChainDeps,
 	type ChainLimits,
 	contextLine,
+	deriveSessionId,
 	displayName,
 	EARLIER_MESSAGES_UNAVAILABLE,
 	estimateTokens,
@@ -347,6 +348,7 @@ describe("buildChain: walking the chain", () => {
 			tokens: estimateTokens(CTX) + estimateTokens(body),
 			count: 1,
 			anchorId: null,
+			sessionId: deriveSessionId("1"),
 		});
 		expect(s.fluxer.fetchCalls).toEqual([]);
 	});
@@ -1248,5 +1250,53 @@ describe("buildChain: determinism", () => {
 		const first = JSON.stringify(await f.build(f.t));
 		expect(JSON.stringify(await f.build(f.t))).toBe(first);
 		expect(JSON.parse(first).mode).toBe("replay");
+	});
+
+	it("replays client-tool history with a cache marker on the tool_result user turn and keeps sessionId", async () => {
+		const s = setup();
+		const q = user("10", "Latest Fluxer news?");
+		const a = replyTo(q, bot("11", "Fluxer released v3 [1]."));
+		const follow = replyTo(a, user("12", "Tell me more."));
+		s.fluxer.store(q, a);
+		const history: MessageParam[] = [
+			{
+				role: "assistant",
+				content: [{ type: "tool_use", id: "tu_1", name: "web_search", input: { query: "Fluxer" } }],
+			},
+			{
+				role: "user",
+				content: [{ type: "tool_result", tool_use_id: "tu_1", content: "[1] News — https://fluxer.app" }],
+			},
+			{ role: "assistant", content: [text("Fluxer released v3 [1].")] },
+		];
+		s.replay.set(["11"], {
+			fingerprint: FP,
+			messages: [{ role: "user", content: [text("Latest Fluxer news?")] }],
+			assistant: [
+				[{ type: "tool_use", id: "tu_1", name: "web_search", input: { query: "Fluxer" }, caller: { type: "direct" } }],
+				[{ type: "text", text: "Fluxer released v3 [1].", citations: null }],
+			],
+			history,
+			sessionId: deriveSessionId("10"),
+			tokens: 200,
+			count: 2,
+		});
+		const r = expectOk(await s.build(follow));
+		expect(r.mode).toBe("replay");
+		expect(r.sessionId).toBe(deriveSessionId("10"));
+		expect(r.messages).toHaveLength(5);
+		// Cache marker goes on the last user message in the stored turn (the tool_result turn), not the earlier user turn.
+		expect(r.messages[0]?.content).toEqual([text("Latest Fluxer news?")]);
+		expect(r.messages[2]?.content).toEqual([
+			{
+				type: "tool_result",
+				tool_use_id: "tu_1",
+				content: "[1] News — https://fluxer.app",
+				cache_control: { type: "ephemeral" },
+			},
+		]);
+		// Rebuild uses the same root message ID -> identical sessionId.
+		const rebuilt = expectOk(await s.build(follow, { forceRebuild: true }));
+		expect(rebuilt.sessionId).toBe(deriveSessionId("10"));
 	});
 });

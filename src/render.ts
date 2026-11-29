@@ -14,6 +14,7 @@ import {
 	type MessageParam,
 	systemClock,
 	type ToolStatus,
+	type WebSource,
 } from "./types.js";
 
 /** Fluxer's length limit for bot messages, in UTF-16 code units (JS string length). */
@@ -51,6 +52,9 @@ interface FetchedDoc {
 	text: string | null;
 }
 
+/** Fallback search sources listed under **Sources** when the model used Exa search without citing `[n]` or URLs. */
+const MAX_FALLBACK_SEARCH_SOURCES = 5;
+
 /**
  * The visible answer: the text blocks joined as returned, with numbered markers ("[1][2]") after
  * each cited block, and the cited sources (deduplicated by URL, first-seen order, at most 10).
@@ -58,11 +62,13 @@ interface FetchedDoc {
  * side of a tool call (or another non-text block) gets a paragraph break when neither side has
  * whitespace there ("I'll search for that." + "Based on the results, …").
  * `history` is the request's messages: web fetch citations point at documents by index across
- * the whole request, so earlier assistant turns count.
+ * the whole request, so earlier assistant turns count. `webSources` holds client-side web tool
+ * results (Exa) for inline `[n]` citation resolution when the model doesn't emit Anthropic citations.
  */
 export function formatAnswer(
 	content: ContentBlock[],
 	history: MessageParam[] = [],
+	webSources: readonly WebSource[] = [],
 ): { text: string; sources: Source[] } {
 	const docs = fetchedDocs(content, history);
 	const sources: Source[] = [];
@@ -86,7 +92,90 @@ export function formatAnswer(
 		}
 		if (cited.length > 0) text = withMarkers(text, cited);
 	}
+	if (sources.length === 0 && webSources.length > 0) {
+		text = resolveWebSources(text, webSources, sources, numbers);
+	}
 	return { text, sources };
+}
+
+/**
+ * Resolves inline `[n]` markers from client-side web results (Exa) outside fenced and inline code,
+ * renumbering cited sources to 1..MAX_SOURCES in first-seen order. Falls back to matching URLs in
+ * the text, else fetched pages, else the top search results so sources still appear under the reply.
+ */
+function resolveWebSources(
+	text: string,
+	webSources: readonly WebSource[],
+	sources: Source[],
+	numbers: Map<string, number>,
+): string {
+	const byId = new Map<number, WebSource>();
+	for (const s of webSources) byId.set(s.id, s);
+
+	let renumbered = false;
+	const updated = transformProse(text, (segment) =>
+		segment
+			.replace(/(?<![\w`])\[(\d+)\](?!\()/g, (match, rawId: string) => {
+				const src = byId.get(Number(rawId));
+				if (!src) return match;
+				renumbered = true;
+				const n = numberSource({ url: src.url, title: src.title }, sources, numbers);
+				return n !== null ? `[${n}]` : "";
+			})
+			.replace(/(\[\d+\])\1+/g, "$1"),
+	);
+
+	if (sources.length > 0) return renumbered ? updated : text;
+
+	// Model didn't cite with [n]: check for URLs from the results mentioned directly in the reply.
+	for (const s of webSources) {
+		const norm = normalizeUrl(s.url);
+		if (text.includes(s.url) || (norm !== null && text.includes(norm))) {
+			numberSource({ url: s.url, title: s.title }, sources, numbers);
+		}
+	}
+	if (sources.length > 0) return text;
+
+	// Still none: prefer explicitly fetched pages, else the top search results.
+	for (const s of webSources) {
+		if (s.kind === "fetch") numberSource({ url: s.url, title: s.title }, sources, numbers);
+	}
+	if (sources.length === 0) {
+		for (const s of webSources) {
+			if (s.kind !== "search") continue;
+			if (sources.length >= MAX_FALLBACK_SEARCH_SOURCES) break;
+			numberSource({ url: s.url, title: s.title }, sources, numbers);
+		}
+	}
+	return text;
+}
+
+/** Applies `fn` to parts of `text` outside fenced code blocks and inline backtick spans. */
+function transformProse(text: string, fn: (segment: string) => string): string {
+	const fences = scanFences(text);
+	const out: string[] = [];
+	let pos = 0;
+	for (const f of fences) {
+		if (f.open > pos) out.push(transformInlineProse(text.slice(pos, f.open), fn));
+		const end = f.closeEnd ?? text.length;
+		out.push(text.slice(f.open, end));
+		pos = end;
+	}
+	if (pos < text.length) out.push(transformInlineProse(text.slice(pos), fn));
+	return out.join("");
+}
+
+function transformInlineProse(segment: string, fn: (prose: string) => string): string {
+	const out: string[] = [];
+	let pos = 0;
+	for (const match of segment.matchAll(/(`+)(?:(?!\1)[\s\S])*?\1/g)) {
+		const start = match.index;
+		if (start > pos) out.push(fn(segment.slice(pos, start)));
+		out.push(match[0]);
+		pos = start + match[0].length;
+	}
+	if (pos < segment.length) out.push(fn(segment.slice(pos)));
+	return out.join("");
 }
 
 function needsBreak(before: string, after: string): boolean {

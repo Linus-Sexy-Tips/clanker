@@ -27,12 +27,14 @@ describe("parseConfig", () => {
 		expect(config.guilds).toEqual({});
 		expect(config.dms.enabled).toBe(true);
 		expect(config.model).toEqual({
+			provider: "anthropic",
 			name: "claude-haiku-5-5",
 			effort: "medium",
 			max_tokens: 8000,
 			system_prompt_file: "",
 			personality: "",
 		});
+		expect(config.tools.provider).toBe("anthropic");
 		expect(config.tools.web_search).toMatchObject({ enabled: true, max_uses: 3 });
 		expect(config.tools.web_fetch).toMatchObject({ enabled: true, max_uses: 3, max_content_tokens: 10_000 });
 		expect(config.context).toEqual({
@@ -52,7 +54,12 @@ describe("parseConfig", () => {
 			overrides: [],
 		});
 		expect(config.presence).toEqual({ status: "online", custom_status: "@mention me to ask" });
-		expect(secrets).toEqual({ fluxerToken: "1234.abcdef", anthropicApiKey: "sk-ant-test" });
+		expect(secrets).toEqual({
+			fluxerToken: "1234.abcdef",
+			anthropicApiKey: "sk-ant-test",
+			opencodeApiKey: null,
+			exaApiKey: null,
+		});
 		expect(systemPrompt).toBe(
 			composeSystemPrompt(DEFAULT_SYSTEM_PROMPT, DEFAULT_PERSONALITY, { searches: 3, fetches: 3 }),
 		);
@@ -134,7 +141,7 @@ users = [123]`,
 			`${minimal}\n[model]\nname = "claude-x"\n[prices."claude-x"]\ninput = 1\noutput = 5\ncache_write_5m = 1.25\ncache_write_1h = 2\ncache_read = 0.1`,
 			env,
 		);
-		expect(custom.prices.input).toBe(1);
+		expect(custom.prices?.input).toBe(1);
 	});
 
 	it("rejects an override of a built-in model that drops its long-context prices", () => {
@@ -144,7 +151,7 @@ users = [123]`,
 			`${base}\n[prices."claude-haiku-5-5".long_context]\nthreshold = 100000\ninput = 0.5\noutput = 2.5\ncache_write_5m = 0.625\ncache_write_1h = 1.0\ncache_read = 0.05`,
 			env,
 		);
-		expect(full.prices.long_context?.input).toBe(0.5);
+		expect(full.prices?.long_context?.input).toBe(0.5);
 	});
 
 	it("rejects an api_url with a query or fragment", () => {
@@ -179,7 +186,12 @@ users = [123]`,
 			{ FLUXER_BOT_TOKEN_FILE: "/run/secrets/fluxer", ANTHROPIC_API_KEY_FILE: "/run/secrets/key" },
 			{ readFile: read },
 		);
-		expect(loaded.secrets).toEqual({ fluxerToken: "999.secretpart", anthropicApiKey: "sk-file" });
+		expect(loaded.secrets).toEqual({
+			fluxerToken: "999.secretpart",
+			anthropicApiKey: "sk-file",
+			opencodeApiKey: null,
+			exaApiKey: null,
+		});
 
 		const missing = errorOf(() => parseConfig(minimal, {}, { readFile: read }));
 		expect(missing).toMatch(/FLUXER_BOT_TOKEN \(or FLUXER_BOT_TOKEN_FILE\) is not set/);
@@ -299,5 +311,129 @@ describe("toolLimitsSection", () => {
 		expect(composeSystemPrompt("Base.", "Be nice.", { searches: null, fetches: null })).toBe(
 			"Base.\n\n## Personality and style\n\nBe nice.",
 		);
+		expect(toolLimitsSection({ searches: 3, fetches: 3, citeInline: true })).toContain("numbered like [1]");
+	});
+});
+
+describe("OpenCode Go and Exa provider config", () => {
+	const goEnv = { FLUXER_BOT_TOKEN: "1234.abcdef", OPENCODE_API_KEY: "oc_sk_test", EXA_API_KEY: "exa_test" };
+
+	it("accepts OpenCode Go with Exa web tools without ANTHROPIC_API_KEY or [prices]", () => {
+		const loaded = parseConfig(
+			`${minimal}
+[model]
+provider = "opencode-go"
+name = "deepseek-v4.1-flash"
+[tools]
+provider = "exa"`,
+			goEnv,
+		);
+		expect(loaded.config.model.provider).toBe("opencode-go");
+		expect(loaded.config.model.name).toBe("deepseek-v4.1-flash");
+		expect(loaded.config.tools.provider).toBe("exa");
+		expect(loaded.prices).toBeNull();
+		expect(loaded.secrets).toEqual({
+			fluxerToken: "1234.abcdef",
+			anthropicApiKey: null,
+			opencodeApiKey: "oc_sk_test",
+			exaApiKey: "exa_test",
+		});
+		expect(loaded.systemPrompt).toContain("numbered like [1]");
+	});
+
+	it("requires model.name and pro.model explicitly for opencode-go", () => {
+		expect(
+			errorOf(() =>
+				parseConfig(
+					`${minimal}
+[model]
+provider = "opencode-go"
+[tools]
+provider = "exa"`,
+					goEnv,
+				),
+			),
+		).toMatch(/^model\.name: set a model ID/m);
+
+		expect(
+			errorOf(() =>
+				parseConfig(
+					`${minimal}
+[model]
+provider = "opencode-go"
+name = "deepseek-v4.1-flash"
+[tools]
+provider = "exa"
+[pro]
+enabled = true`,
+					goEnv,
+				),
+			),
+		).toMatch(/^pro\.model: set a model ID/m);
+	});
+
+	it("rejects Anthropic web tools when OpenCode Go is active, but allows web tools disabled without EXA_API_KEY", () => {
+		expect(
+			errorOf(() =>
+				parseConfig(
+					`${minimal}
+[model]
+provider = "opencode-go"
+name = "deepseek-v4.1-flash"`,
+					goEnv,
+				),
+			),
+		).toMatch(/tools\.provider: Anthropic web tools only work/);
+
+		const noWeb = parseConfig(
+			`${minimal}
+[model]
+provider = "opencode-go"
+name = "deepseek-v4.1-flash"
+[tools.web_search]
+enabled = false
+[tools.web_fetch]
+enabled = false`,
+			{ FLUXER_BOT_TOKEN: "1234.abcdef", OPENCODE_API_KEY: "oc_sk_test" },
+		);
+		expect(noWeb.secrets.exaApiKey).toBeNull();
+		expect(noWeb.secrets.anthropicApiKey).toBeNull();
+	});
+
+	it("supports Anthropic models with Exa web tools and mixed standard/pro providers", () => {
+		const anthExa = parseConfig(`${minimal}\n[tools]\nprovider = "exa"`, { ...env, EXA_API_KEY: "exa_test" });
+		expect(anthExa.config.model.provider).toBe("anthropic");
+		expect(anthExa.config.tools.provider).toBe("exa");
+		expect(anthExa.secrets.exaApiKey).toBe("exa_test");
+		expect(anthExa.secrets.opencodeApiKey).toBeNull();
+
+		const mixed = parseConfig(
+			`${minimal}
+[model]
+provider = "opencode-go"
+name = "deepseek-v4.1-flash"
+[tools]
+provider = "exa"
+[pro]
+enabled = true
+provider = "anthropic"
+model = "claude-sonnet-5-5"`,
+			{ ...goEnv, ANTHROPIC_API_KEY: "sk-ant-test" },
+		);
+		expect(mixed.pro?.config.model.provider).toBe("anthropic");
+		expect(mixed.pro?.prices).toBe(DEFAULT_PRICES["claude-sonnet-5-5"]);
+		expect(mixed.secrets.anthropicApiKey).toBe("sk-ant-test");
+		expect(mixed.secrets.opencodeApiKey).toBe("oc_sk_test");
+	});
+
+	it("changes fingerprint when model.provider or tools.provider changes", () => {
+		const a = parseConfig(`${minimal}\n[tools]\nprovider = "exa"`, { ...env, EXA_API_KEY: "exa_test" }).fingerprint;
+		const b = parseConfig(`${minimal}`, env).fingerprint;
+		const c = parseConfig(
+			`${minimal}\n[model]\nprovider = "opencode-go"\nname = "claude-haiku-5-5"\n[tools]\nprovider = "exa"`,
+			goEnv,
+		).fingerprint;
+		expect(a).not.toBe(b);
+		expect(a).not.toBe(c);
 	});
 });

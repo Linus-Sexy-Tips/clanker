@@ -6,7 +6,7 @@ import { type Config, type ModelPrices, ratesFor, WEB_SEARCH_USD_PER_REQUEST } f
 import { formatUsd, tokenCost, usd } from "./money.js";
 import type { Store } from "./store.js";
 import { dayKey, formatDuration, monthKey, nextDayStart, nextMonthStart, zoneName } from "./time.js";
-import type { Clock, LimitCheck, LimitKind, Logger, Micros, Usage, UsageRow } from "./types.js";
+import type { CallCostMeta, Clock, LimitCheck, LimitKind, Logger, Micros, Usage, UsageRow } from "./types.js";
 
 /** Total prompt tokens of a call: uncached input plus cache writes and reads. */
 export function promptTokens(usage: Usage): number {
@@ -28,26 +28,36 @@ export function cacheWrites(usage: Usage): { w5m: number; w1h: number } {
 	return { w5m: total - split.ephemeral_1h_input_tokens, w1h: split.ephemeral_1h_input_tokens };
 }
 
-/** Cost of one API call from its usage, rounded up to a whole micro-dollar. */
-export function costOf(usage: Usage, prices: ModelPrices): Micros {
-	const rates = ratesFor(prices, promptTokens(usage));
-	const { w5m, w1h } = cacheWrites(usage);
-	const searches = usage.server_tool_use?.web_search_requests ?? 0;
-	const total =
-		tokenCost(usage.input_tokens, rates.input) +
-		tokenCost(w5m, rates.cache_write_5m) +
-		tokenCost(w1h, rates.cache_write_1h) +
-		tokenCost(usage.cache_read_input_tokens ?? 0, rates.cache_read) +
-		tokenCost(usage.output_tokens, rates.output) +
-		searches * usd(WEB_SEARCH_USD_PER_REQUEST);
-	return Math.ceil(total - 1e-6);
+/**
+ * Cost of one API call in whole micro-dollars (rounded up). Uses provider-reported cost when present
+ * (OpenCode Go allowance + balance charge), else prices token usage from `prices`, plus any client web
+ * tool cost (Exa).
+ */
+export function costOf(usage: Usage, prices: ModelPrices | null, meta?: CallCostMeta): Micros {
+	let modelCost = 0;
+	if (meta?.reportedCost !== undefined) {
+		modelCost = meta.reportedCost;
+	} else if (prices) {
+		const rates = ratesFor(prices, promptTokens(usage));
+		const { w5m, w1h } = cacheWrites(usage);
+		const searches = usage.server_tool_use?.web_search_requests ?? 0;
+		const total =
+			tokenCost(usage.input_tokens, rates.input) +
+			tokenCost(w5m, rates.cache_write_5m) +
+			tokenCost(w1h, rates.cache_write_1h) +
+			tokenCost(usage.cache_read_input_tokens ?? 0, rates.cache_read) +
+			tokenCost(usage.output_tokens, rates.output) +
+			searches * usd(WEB_SEARCH_USD_PER_REQUEST);
+		modelCost = Math.ceil(total - 1e-6);
+	}
+	return modelCost + (meta?.webCost ?? 0);
 }
 
 export interface SpendOptions {
 	config: Config;
-	prices: ModelPrices;
+	prices: ModelPrices | null;
 	/** The pro tier's prices, when [pro] is on. */
-	pro?: { prices: ModelPrices } | null;
+	pro?: { prices: ModelPrices | null } | null;
 	store: Store;
 	clock: Clock;
 	log: Logger;
@@ -109,8 +119,8 @@ export class Spend {
 	}
 
 	/**
-	 * Records the actual cost of one call, at the tier's prices. Returns the monthly alerts due for
-	 * the first time this month: 80 at 80% of the cap, 100 once spend reaches it.
+	 * Records the actual cost of one call, at the tier's prices or provider-reported cost. Returns the
+	 * monthly alerts due for the first time this month: 80 at 80% of the cap, 100 once spend reaches it.
 	 */
 	record(
 		userId: string,
@@ -118,24 +128,26 @@ export class Spend {
 		model: string,
 		usage: Usage,
 		pro = false,
+		meta?: CallCostMeta,
 	): { cost: Micros; month: Micros; alerts: Array<80 | 100>; recorded: boolean } {
 		const now = this.opts.clock.now();
-		const cost = costOf(usage, pro && this.opts.pro ? this.opts.pro.prices : this.opts.prices);
+		const cost = costOf(usage, pro && this.opts.pro ? this.opts.pro.prices : this.opts.prices, meta);
 		const day = dayKey(now, this.tz);
 		const monthK = monthKey(now, this.tz);
-		const { w5m, w1h } = cacheWrites(usage);
+		const ocTokens = meta?.opencode?.tokens;
+		const { w5m, w1h } = ocTokens ? { w5m: ocTokens.cacheWrite5m, w1h: ocTokens.cacheWrite1h } : cacheWrites(usage);
 		const row: UsageRow = {
 			ts: now,
 			userId,
 			guildId,
 			model,
-			inputTokens: usage.input_tokens,
-			outputTokens: usage.output_tokens,
+			inputTokens: ocTokens ? ocTokens.input : usage.input_tokens,
+			outputTokens: ocTokens ? ocTokens.output : usage.output_tokens,
 			cacheWrite5mTokens: w5m,
 			cacheWrite1hTokens: w1h,
-			cacheReadTokens: usage.cache_read_input_tokens ?? 0,
-			webSearches: usage.server_tool_use?.web_search_requests ?? 0,
-			webFetches: usage.server_tool_use?.web_fetch_requests ?? 0,
+			cacheReadTokens: ocTokens ? ocTokens.cacheRead : (usage.cache_read_input_tokens ?? 0),
+			webSearches: (usage.server_tool_use?.web_search_requests ?? 0) + (meta?.webSearches ?? 0),
+			webFetches: (usage.server_tool_use?.web_fetch_requests ?? 0) + (meta?.webFetches ?? 0),
 			cost,
 			day,
 			month: monthK,

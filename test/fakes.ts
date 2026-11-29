@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // In-memory fakes of Fluxer and the Claude runner for end-to-end tests of the message flow.
 
-import type { RunHooks } from "../src/claude.js";
+import type { RunHooks, RunOptions } from "../src/claude.js";
 import type { Tier } from "../src/config.js";
 import {
 	type ChatMessage,
@@ -263,6 +263,7 @@ export class FakeRunner {
 	readonly calls: MessageParam[][] = [];
 	/** The tier of each run (undefined = the runner's default, standard). */
 	readonly tiers: Array<Tier | undefined> = [];
+	readonly sessionIds: Array<string | undefined> = [];
 	private readonly scripts: Script[] = [];
 
 	/** Queues a turn. Without a script, run() answers "ok". */
@@ -281,9 +282,10 @@ export class FakeRunner {
 		});
 	}
 
-	async run(messages: MessageParam[], hooks: RunHooks, tier?: Tier): Promise<TurnResult> {
+	async run(messages: MessageParam[], hooks: RunHooks, tier?: Tier, opts?: RunOptions): Promise<TurnResult> {
 		this.calls.push(messages);
 		this.tiers.push(tier);
+		this.sessionIds.push(opts?.sessionId);
 		const script = this.scripts.shift();
 		if (!script) throw new Error("FakeRunner: no scripted turn left");
 		return script(messages, hooks);

@@ -2,7 +2,7 @@
 // Built-in system prompt: fixed rules plus an editable personality section. It must not contain
 // anything that changes between requests (dates, names, IDs), so it stays cacheable across chains.
 
-export const DEFAULT_SYSTEM_PROMPT = `You are Clanker, an AI assistant that lives in Fluxer, a chat platform similar to Discord. You are a bot powered by Claude, a model made by Anthropic. People talk to you by mentioning you, replying to your messages, or messaging you directly. If anyone asks, say plainly that you are an AI bot; never claim or imply that you are human.
+export const DEFAULT_SYSTEM_PROMPT = `You are Clanker, an AI assistant that lives in Fluxer, a chat platform similar to Discord. People talk to you by mentioning you, replying to your messages, or messaging you directly. If anyone asks, say plainly that you are an AI bot; never claim or imply that you are human.
 
 ## What you see
 
@@ -44,6 +44,8 @@ export const MAX_PERSONALITY_CHARS = 2000;
 export interface ToolLimits {
 	searches: number | null;
 	fetches: number | null;
+	/** Client-side web tools (Exa) return numbered results like [1] for inline citation. */
+	citeInline?: boolean;
 }
 
 const times = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
@@ -57,10 +59,13 @@ export function toolLimitsSection(l: ToolLimits): string {
 	if (l.searches !== null) parts.push(`run up to ${times(l.searches, "web search", "web searches")}`);
 	if (l.fetches !== null) parts.push(`fetch up to ${times(l.fetches, "page", "pages")}`);
 	if (parts.length === 0) return "";
-	return `## Web budget\n\nFor each answer you can ${parts.join(" and ")}. Calls past that fail, so plan your lookups to fit: start with the ones most likely to settle the question, skip ones that would repeat what you already have, and once the budget is used up, answer with what you found.`;
+	const cite = l.citeInline
+		? " Results are numbered like [1]; cite the ones you use inline with [1] and don't add your own list of links."
+		: "";
+	return `## Web budget\n\nFor each answer you can ${parts.join(" and ")}. Calls past that fail, so plan your lookups to fit: start with the ones most likely to settle the question, skip ones that would repeat what you already have, and once the budget is used up, answer with what you found.${cite}`;
 }
 
-/** The system prompt sent to Claude: the fixed rules, the web budget, then the personality section. */
+/** The system prompt sent to the model: the fixed rules, the web budget, then the personality section. */
 export function composeSystemPrompt(base: string, personality: string, limits?: ToolLimits): string {
 	const budget = limits ? toolLimitsSection(limits) : "";
 	return `${base}${budget ? `\n\n${budget}` : ""}\n\n## Personality and style\n\n${personality.trim()}`;

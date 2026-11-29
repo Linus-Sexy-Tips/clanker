@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Configuration: one TOML file, validated strictly at startup, plus two secrets from the environment.
+// Configuration: one TOML file, validated strictly at startup, plus secrets from the environment.
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -15,6 +15,7 @@ import {
 	type ToolLimits,
 } from "./prompt.js";
 import { isValidTimeZone } from "./time.js";
+import type { ModelProvider } from "./types.js";
 
 export class ConfigError extends Error {
 	override name = "ConfigError";
@@ -137,7 +138,8 @@ export const ConfigSchema = z.strictObject({
 
 	model: z
 		.strictObject({
-			name: z.string().min(1).prefault("claude-haiku-5-5"),
+			provider: z.enum(["anthropic", "opencode-go"]).prefault("anthropic"),
+			name: z.string().min(1).optional(),
 			effort: z.enum(["low", "medium", "high", "xhigh", "max"]).prefault("medium"),
 			max_tokens: int(1024, 128_000).prefault(8000),
 			system_prompt_file: z.string().prefault(""),
@@ -147,6 +149,7 @@ export const ConfigSchema = z.strictObject({
 
 	tools: z
 		.strictObject({
+			provider: z.enum(["anthropic", "exa"]).prefault("anthropic"),
 			web_search: z
 				.strictObject({
 					enabled: z.boolean().prefault(true),
@@ -225,7 +228,8 @@ export const ConfigSchema = z.strictObject({
 			enabled: z.boolean().prefault(false),
 			users: idList,
 			roles: idList,
-			model: z.string().min(1).prefault("claude-sonnet-5-5"),
+			provider: z.enum(["anthropic", "opencode-go"]).optional(),
+			model: z.string().min(1).optional(),
 			effort: z.enum(["low", "medium", "high", "xhigh", "max"]).prefault("high"),
 			max_tokens: int(1024, 128_000).prefault(16_000),
 			web_search_max_uses: int(1, 10).prefault(10),
@@ -262,23 +266,31 @@ export const ConfigSchema = z.strictObject({
 		.prefault({}),
 });
 
-export type Config = z.infer<typeof ConfigSchema>;
+type RawConfig = z.infer<typeof ConfigSchema>;
+
+export type Config = Omit<RawConfig, "model" | "pro"> & {
+	model: Omit<RawConfig["model"], "name"> & { name: string };
+	pro: Omit<RawConfig["pro"], "provider" | "model"> & { provider: ModelProvider; model: string };
+};
 
 export interface Secrets {
 	fluxerToken: string;
-	anthropicApiKey: string;
+	anthropicApiKey: string | null;
+	opencodeApiKey: string | null;
+	exaApiKey: string | null;
 }
 
 /**
- * What one tier sends to Claude. `config` is the full config with the tier's model, effort, tool
- * budgets and context limits in place, so code that takes a Config works per tier.
+ * What one tier sends to the model provider. `config` is the full config with the tier's provider,
+ * model, effort, tool budgets and context limits in place, so code that takes a Config works per tier.
  */
 export interface Tier {
 	name: TierName;
 	config: Config;
-	/** basePrompt, the tier's tool limits, and the personality section, as sent to Claude. */
+	/** basePrompt, the tier's tool limits, and the personality section, as sent to the model. */
 	systemPrompt: string;
-	prices: ModelPrices;
+	/** Token prices for Anthropic models, or optional fallback prices for OpenCode Go models. */
+	prices: ModelPrices | null;
 	/** Hash of everything that changes the request prefix. Replay entries only match the same fingerprint. */
 	fingerprint: string;
 }
@@ -303,13 +315,14 @@ export interface LoadedConfig extends Tier {
 
 // ---------------------------------------------------------------- tiers
 
-/** The config as the pro tier sees it: the [pro] model, effort, tool budgets and context limits. */
+/** The config as the pro tier sees it: the [pro] provider, model, effort, tool budgets and context limits. */
 export function proConfig(config: Config): Config {
 	const p = config.pro;
 	return {
 		...config,
-		model: { ...config.model, name: p.model, effort: p.effort, max_tokens: p.max_tokens },
+		model: { ...config.model, provider: p.provider, name: p.model, effort: p.effort, max_tokens: p.max_tokens },
 		tools: {
+			...config.tools,
 			web_search: { ...config.tools.web_search, max_uses: p.web_search_max_uses },
 			web_fetch: { ...config.tools.web_fetch, max_uses: p.web_fetch_max_uses },
 		},
@@ -342,11 +355,22 @@ export function ratesFor(prices: ModelPrices, prompt: number): Rates {
 	return long && prompt > long.threshold ? long : prices;
 }
 
-/** The prices for a model: the [prices] entry, else the built-in one. Problems go to `problems`. */
-function pricesFor(config: Config, model: string, key: string, problems: string[]): ModelPrices | null {
+/**
+ * The prices for a model: the [prices] entry, else the built-in one. Required for Anthropic;
+ * optional for OpenCode Go (which reports actual cost and allowance on every response).
+ */
+function pricesFor(
+	config: Config,
+	provider: ModelProvider,
+	model: string,
+	key: string,
+	problems: string[],
+): ModelPrices | null {
 	const prices = config.prices[model] ?? DEFAULT_PRICES[model];
 	if (!prices) {
-		problems.push(`${key}: no prices known for "${model}"; add them under [prices."${model}"]`);
+		if (provider === "anthropic") {
+			problems.push(`${key}: no prices known for "${model}"; add them under [prices."${model}"]`);
+		}
 		return null;
 	}
 	const builtIn = DEFAULT_PRICES[model];
@@ -399,8 +423,8 @@ export interface ParseOptions {
 }
 
 /**
- * Parses and validates a config. Throws ConfigError listing the problems found: schema and secret
- * problems first; the cross-field checks run only once the schema passes.
+ * Parses and validates a config. Throws ConfigError listing the problems found: schema and
+ * Fluxer token problems first; provider secrets and cross-field checks run once the schema passes.
  */
 export function parseConfig(tomlText: string, env: Env, opts: ParseOptions = {}): LoadedConfig {
 	const read = opts.readFile ?? ((p: string) => readFileSync(p, "utf8"));
@@ -416,11 +440,8 @@ export function parseConfig(tomlText: string, env: Env, opts: ParseOptions = {})
 	const parsed = ConfigSchema.safeParse(raw);
 	const problems: string[] = parsed.success ? [] : formatIssues(parsed.error);
 
-	const secrets: Secrets = {
-		fluxerToken: secret(env, "FLUXER_BOT_TOKEN", read, problems),
-		anthropicApiKey: secret(env, "ANTHROPIC_API_KEY", read, problems),
-	};
-	if (secrets.fluxerToken && !/^\d+\.\S+$/.test(secrets.fluxerToken.replace(/^Bot\s+/i, ""))) {
+	const fluxerToken = secret(env, "FLUXER_BOT_TOKEN", read, problems);
+	if (fluxerToken && !/^\d+\.\S+$/.test(fluxerToken.replace(/^Bot\s+/i, ""))) {
 		problems.push("FLUXER_BOT_TOKEN doesn't look like a Fluxer bot token (<application id>.<secret>)");
 	}
 
@@ -428,7 +449,55 @@ export function parseConfig(tomlText: string, env: Env, opts: ParseOptions = {})
 		problems.push("(More checks run once these are fixed.)");
 		throw new ConfigError(problems.join("\n"));
 	}
-	const config = parsed.data;
+	const rawConfig = parsed.data;
+
+	// Resolve provider-dependent defaults before cross-field checks.
+	const modelProvider = rawConfig.model.provider;
+	let modelName = rawConfig.model.name;
+	if (!modelName) {
+		if (modelProvider === "anthropic") {
+			modelName = "claude-haiku-5-5";
+		} else {
+			problems.push(
+				'model.name: set a model ID when model.provider is "opencode-go" (for example "deepseek-v4.1-flash" or "claude-haiku-5-5")',
+			);
+			modelName = "";
+		}
+	}
+	const proProvider = rawConfig.pro.provider ?? modelProvider;
+	let proModel = rawConfig.pro.model;
+	if (!proModel) {
+		if (!rawConfig.pro.enabled || proProvider === "anthropic") {
+			proModel = "claude-sonnet-5-5";
+		} else {
+			problems.push('pro.model: set a model ID when the pro tier uses "opencode-go"');
+			proModel = "";
+		}
+	}
+
+	const config: Config = {
+		...rawConfig,
+		model: { ...rawConfig.model, name: modelName },
+		pro: { ...rawConfig.pro, provider: proProvider, model: proModel },
+	};
+
+	// Provider-specific secrets and tool compatibility.
+	const activeProviders = new Set<ModelProvider>([config.model.provider]);
+	if (config.pro.enabled) activeProviders.add(config.pro.provider);
+	const webEnabled = config.tools.web_search.enabled || config.tools.web_fetch.enabled;
+
+	if (webEnabled && config.tools.provider === "anthropic" && activeProviders.has("opencode-go")) {
+		problems.push(
+			'tools.provider: Anthropic web tools only work with model.provider = "anthropic"; set tools.provider = "exa" or disable web_search and web_fetch',
+		);
+	}
+
+	const secrets: Secrets = {
+		fluxerToken,
+		anthropicApiKey: activeProviders.has("anthropic") ? secret(env, "ANTHROPIC_API_KEY", read, problems) : null,
+		opencodeApiKey: activeProviders.has("opencode-go") ? secret(env, "OPENCODE_API_KEY", read, problems) : null,
+		exaApiKey: webEnabled && config.tools.provider === "exa" ? secret(env, "EXA_API_KEY", read, problems) : null,
+	};
 
 	// Cross-field checks.
 	const pro = config.pro.enabled ? proConfig(config) : null;
@@ -455,9 +524,13 @@ export function parseConfig(tomlText: string, env: Env, opts: ParseOptions = {})
 	if (config.access.blocked_users.includes(config.owner_id)) {
 		problems.push("access.blocked_users: the owner can't be blocked");
 	}
-	const prices = pricesFor(config, config.model.name, "model.name", problems);
+	const prices = modelName ? pricesFor(config, config.model.provider, modelName, "model.name", problems) : null;
 	const proPrices =
-		pro && pro.model.name !== config.model.name ? pricesFor(config, pro.model.name, "pro.model", problems) : prices;
+		pro && proModel
+			? pro.model.provider === config.model.provider && pro.model.name === config.model.name
+				? prices
+				: pricesFor(config, pro.model.provider, proModel, "pro.model", problems)
+			: null;
 	for (const [name, t] of [
 		["tools.web_search", config.tools.web_search],
 		["tools.web_fetch", config.tools.web_fetch],
@@ -496,9 +569,9 @@ export function parseConfig(tomlText: string, env: Env, opts: ParseOptions = {})
 		defaultPersonality,
 		personality: defaultPersonality,
 		systemPrompt: "",
-		prices: prices as ModelPrices,
+		prices,
 		fingerprint: "",
-		pro: pro ? { name: "pro", config: pro, systemPrompt: "", prices: proPrices as ModelPrices, fingerprint: "" } : null,
+		pro: pro ? { name: "pro", config: pro, systemPrompt: "", prices: proPrices, fingerprint: "" } : null,
 		heartbeatFile,
 	};
 	applyPersonality(loaded, null);
@@ -519,13 +592,19 @@ export function applyPersonality(loaded: LoadedConfig, personality: string | nul
 
 /** The tier's web tool budgets, for the system prompt (null = the tool is off). */
 function toolLimits(config: Config): ToolLimits {
-	const { web_search: search, web_fetch: fetch } = config.tools;
-	return { searches: search.enabled ? search.max_uses : null, fetches: fetch.enabled ? fetch.max_uses : null };
+	const { provider, web_search: search, web_fetch: fetch } = config.tools;
+	const citeInline = provider === "exa" && (search.enabled || (fetch.enabled && fetch.citations));
+	return {
+		searches: search.enabled ? search.max_uses : null,
+		fetches: fetch.enabled ? fetch.max_uses : null,
+		...(citeInline ? { citeInline: true } : {}),
+	};
 }
 
 /** Everything that changes the bytes at the start of a request, hashed. */
 function fingerprintOf(config: Config, systemPrompt: string): string {
 	const relevant = {
+		provider: config.model.provider,
 		model: config.model.name,
 		effort: config.model.effort,
 		max_tokens: config.model.max_tokens,

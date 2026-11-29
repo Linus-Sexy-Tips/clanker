@@ -80,4 +80,54 @@ describe("command texts", () => {
 	it("too-long notice", () => {
 		expect(notices.tooLong(50, 50_000)).toMatch(/my limit is 50 messages or about 50,000 tokens/);
 	});
+
+	it("help, status, and unavailable notices reflect OpenCode Go and Exa", () => {
+		const h = helpText({
+			botName: "Clanker",
+			provider: "opencode-go",
+			model: "deepseek-v4.1-flash",
+			effort: "medium",
+			dailyCap: 5_000_000,
+			monthlyCap: 100_000_000,
+			sourceUrl: "https://github.com/Linus-Sexy-Tips/clanker",
+			webSearch: true,
+			webFetch: true,
+			webProvider: "exa",
+			dms: false,
+		});
+		expect(h).toContain("with `deepseek-v4.1-flash` (effort medium) via OpenCode Go.");
+		expect(h).toContain("sent to OpenCode Go to write the answer.");
+		expect(h).toContain("search the web and read links via Exa.");
+
+		const s = statusText({
+			version: "0.7.0",
+			uptimeMs: 60_000,
+			connection: "connected",
+			provider: "opencode-go",
+			model: "deepseek-v4.1-flash",
+			effort: "medium",
+			pro: { provider: "opencode-go", model: "kimi-k3.1-pro", effort: "high" },
+			webProvider: "exa",
+			guilds: [],
+			today: {
+				requests: 1,
+				cost: 10_000,
+				inputTokens: 100,
+				cacheWriteTokens: 0,
+				cacheReadTokens: 100,
+				webSearches: 1,
+				webFetches: 0,
+			},
+			month: 10_000,
+			monthlyCap: 100_000_000,
+			replayEntries: 0,
+			active: 0,
+			queued: 0,
+		});
+		expect(s).toContain("`deepseek-v4.1-flash` (OpenCode Go, effort medium)");
+		expect(s).toContain("pro: `kimi-k3.1-pro` (OpenCode Go, effort high)");
+		expect(s).toContain("web: Exa");
+		expect(notices.unavailable("opencode-go")).toContain("OpenCode Go");
+		expect(notices.unavailable("anthropic")).toContain("Claude");
+	});
 });
