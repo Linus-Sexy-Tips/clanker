@@ -1,17 +1,23 @@
 # Clanker configuration. Copy to /config/clanker.toml, or set CLANKER_CONFIG to its path.
-# Only owner_id is required. Values shown are the defaults unless marked "example". More in docs/deploy.md.
-# Secrets come from environment variables, not this file: FLUXER_BOT_TOKEN and ANTHROPIC_API_KEY,
-# or FLUXER_BOT_TOKEN_FILE and ANTHROPIC_API_KEY_FILE with the path of a file holding the value.
+# Only owner_id is required when using the Anthropic defaults. Values shown are the defaults
+# unless marked "example". See docs/deploy.md for setup steps.
+#
+# Secrets come from environment variables, not this file:
+#   FLUXER_BOT_TOKEN     (always required)
+#   ANTHROPIC_API_KEY    (when any active tier uses model.provider = "anthropic")
+#   OPENCODE_API_KEY     (when any active tier uses model.provider = "opencode-go")
+#   EXA_API_KEY          (when tools.provider = "exa" and web_search or web_fetch is enabled)
+# Each variable also accepts a *_FILE variant with the path of a file holding the value.
 
-owner_id = "1234567890"                   # example: your Fluxer user ID; gets alerts and owner commands
-api_url = "https://api.fluxer.app/v1"     # change for a self-hosted Fluxer
+owner_id = "1234567890"                   # example: your Fluxer user ID, gets alerts and owner commands
+api_url = "https://api.fluxer.app/v1"     # change for a self-hosted Fluxer instance
 # gateway_url = "wss://gateway.fluxer.app"  # normally discovered from the API
 timezone = "UTC"                          # IANA zone for caps and timestamps, e.g. "America/Vancouver"
-data_dir = "/data"                        # ledger and heartbeat; relative = from the working directory
+data_dir = "/data"                        # ledger and heartbeat (relative paths resolve from the working directory)
 source_url = "https://github.com/Linus-Sexy-Tips/clanker"  # AGPL: point this at your fork if you change the code
 
 [access]
-users = []                                # example: ["1234567890"]; allowed wherever the bot answers
+users = []                                # example: ["1234567890"], allowed wherever the bot answers
 blocked_users = []                        # never allowed, whatever their grants and roles (`block user` adds more)
 guilds_leave_unlisted = true              # leave any community not listed under [guilds]
 
@@ -22,22 +28,26 @@ guilds_leave_unlisted = true              # leave any community not listed under
 # channels = []                           # empty = any channel the bot can see
 
 [dms]
-enabled = true                            # users allowed by ID can DM the bot (roles don't count); the owner always can
-groups = true                             # answer mentions and replies in group DMs; false = leave them
+enabled = true                            # users allowed by ID can DM the bot (roles don't count), the owner always can
+groups = true                             # answer mentions and replies in group DMs (false = leave them)
 
 [model]
-name = "claude-haiku-5-5"
+provider = "anthropic"                    # "anthropic" or "opencode-go"
+name = "claude-haiku-5-5"                 # required when provider = "opencode-go" (e.g. "deepseek-v4.1-flash")
 effort = "medium"                         # low, medium, high, xhigh, or max
 max_tokens = 8000                         # includes thinking
-system_prompt_file = ""                   # empty = built-in prompt; relative to this file
-personality = ""                          # personality and style section; empty = built-in (owner command `personality set` overrides)
+system_prompt_file = ""                   # empty = built-in prompt (relative paths resolve from this file)
+personality = ""                          # personality and style section (empty = built-in, `personality set` overrides)
+
+[tools]
+provider = "anthropic"                    # "anthropic" or "exa" (set "exa" when using OpenCode Go with web tools)
 
 [tools.web_search]
 enabled = true
-max_uses = 3                              # searches per request, US$0.01 each
+max_uses = 3                              # searches per request (US$0.01 on Anthropic, about US$0.007 on Exa)
 allowed_domains = []                      # set this or blocked_domains, not both
 blocked_domains = []
-# [tools.web_search.user_location]        # optional; localizes results
+# [tools.web_search.user_location]        # optional: localizes results (Exa uses country only)
 # city = "Vancouver"
 # region = "British Columbia"
 # country = "CA"
@@ -45,8 +55,8 @@ blocked_domains = []
 
 [tools.web_fetch]
 enabled = true
-max_uses = 3                              # pages per request
-max_content_tokens = 10000                # token cap per page; PDFs aren't capped
+max_uses = 3                              # pages per request (free on Anthropic, about US$0.001 on Exa)
+max_content_tokens = 10000                # token cap per page (Anthropic PDFs aren't capped)
 allowed_domains = []
 blocked_domains = []
 citations = true
@@ -54,8 +64,8 @@ citations = true
 [context]
 max_messages = 50                         # longest reply chain, in messages
 max_chain_tokens = 50000                  # longest reply chain, in estimated tokens
-max_request_tokens = 100000               # largest prompt; chain and tool budgets must fit, checked at startup
-max_images = 4                            # images from the chain sent to Claude, up to 5 MiB each
+max_request_tokens = 100000               # largest prompt (chain and tool budgets must fit, checked at startup)
+max_images = 4                            # images sent from the chain, up to 5 MiB each (set 0 for text-only models)
 
 [cache]
 system_ttl = "1h"                         # "5m" or "1h": cache lifetime of the shared system prompt
@@ -63,19 +73,20 @@ replay_ttl_seconds = 300                  # how long to keep exact API turns in 
 replay_max_mb = 64                        # memory cap for those turns
 
 [limits]
-user_daily_usd = 5.00                     # per user per day; 0 blocks
-monthly_usd = 100.00                      # all users together per month; same rule
+user_daily_usd = 5.00                     # per user per day (0 blocks)
+monthly_usd = 100.00                      # all users together per month (0 blocks)
 notice = "reply"                          # limit notices: "reply" in the channel, or "dm"
 cooldown_seconds = 5                      # minimum time between a user's requests
-max_concurrent = 4                        # Claude requests at once
-max_queue = 8                             # requests waiting for a slot; more get a "busy" notice
+max_concurrent = 4                        # model requests at once
+max_queue = 8                             # requests waiting for a slot (more get a "busy" notice)
 
 # Higher daily caps for some users or roles. The highest matching cap applies.
 # [[limits.overrides]]
-# role = "4567890123"                     # or user = "<id>"; set exactly one
+# role = "4567890123"                     # or user = "<id>" (set exactly one)
 # user_daily_usd = 10.00
 
 # Prices in USD per million tokens. Built in for claude-haiku-5-5, claude-sonnet-5-5, and claude-opus-5-5.
+# Required for unknown Anthropic models, optional for OpenCode Go (which reports usage cost per call).
 # An entry here replaces the built-in one completely.
 # [prices."claude-some-model"]
 # input = 1.0
@@ -93,31 +104,32 @@ max_queue = 8                             # requests waiting for a slot; more ge
 # cache_read = 0.05
 
 # A second tier for some users: another model with bigger budgets, and its own daily cap.
-# Users and roles listed here, or added with the owner command `pro add user|role`, get it.
+# Users and roles listed here, or added with `pro add user|role`, get it.
 # Settings not listed here (domains, page size, images, monthly cap) are shared with everyone.
 [pro]
 enabled = false
 users = []                                # example: ["1234567890"]
 roles = []                                # example: ["4567890123"]
-model = "claude-sonnet-5-5"
+# provider = "anthropic"                  # optional: defaults to model.provider
+model = "claude-sonnet-5-5"               # required when the pro tier uses "opencode-go" (e.g. "kimi-k3.1-pro")
 effort = "high"
 max_tokens = 16000                        # includes thinking
 web_search_max_uses = 10
 web_fetch_max_uses = 5
 max_chain_tokens = 100000
 max_request_tokens = 200000
-user_daily_usd = 10.00                    # per pro user per day; overrides above it still apply
+user_daily_usd = 10.00                    # per pro user per day (overrides above it still apply)
 
 [replies]
-thread_after_chars = 500                  # longer answers in a community channel go to a thread; 0 = never
+thread_after_chars = 500                  # longer answers in a community channel move to a thread (0 = never)
 
 [presence]
 status = "online"                         # online, idle, dnd, or invisible
-custom_status = "@mention me to ask"      # up to 128 characters; "" for none
+custom_status = "@mention me to ask"      # up to 128 characters ("" for none)
 
 [log]
-level = "info"                            # debug, info, warn, or error; debug also logs message text and model output
+level = "info"                            # debug, info, warn, or error (debug logs message text and model output)
 
 [health]
 ping_url = ""                             # e.g. a Healthchecks.io URL, pinged every 5 min while connected
-heartbeat_file = ""                       # empty = <data_dir>/heartbeat; CLANKER_HEARTBEAT_FILE must match
+heartbeat_file = ""                       # empty = <data_dir>/heartbeat (CLANKER_HEARTBEAT_FILE must match)
