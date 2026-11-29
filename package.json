@@ -1,6 +1,6 @@
 {
 	"name": "clanker",
-	"version": "0.6.4",
+	"version": "0.7.0",
 	"private": true,
 	"description": "Self-hosted Fluxer bot for Anthropic and OpenCode Go models, with web search and fetch, spending caps, and prompt caching.",
 	"license": "AGPL-3.0-or-later",
