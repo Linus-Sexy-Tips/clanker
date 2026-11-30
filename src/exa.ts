@@ -11,6 +11,9 @@ const EXA_BASE_URL = "https://api.exa.ai";
 const EXA_SEARCH_RESULTS = 8;
 /** Per-result highlight cap; keeps an 8-result response comfortably inside SEARCH_RESULT_TOKENS. */
 const EXA_HIGHLIGHT_CHARS = 1000;
+/** Caps on result metadata so adversarial titles or URLs cannot blow the prompt budget. */
+const MAX_RESULT_TITLE_CHARS = 200;
+const MAX_RESULT_URL_CHARS = 2048;
 /** Fallback list prices (USD) used only if a response omits costDollars.total. */
 const EXA_SEARCH_FALLBACK_USD = 0.007;
 const EXA_FETCH_FALLBACK_USD = 0.001;
@@ -109,6 +112,9 @@ export function checkFetchUrl(
 	if (parsed.username !== "" || parsed.password !== "") {
 		return { ok: false, reason: "Invalid URL: URLs with embedded credentials aren't allowed." };
 	}
+	if (parsed.href.length > MAX_RESULT_URL_CHARS) {
+		return { ok: false, reason: "Invalid URL: URL is too long." };
+	}
 	if (allowedDomains.length > 0 && !allowedDomains.some((rule) => matchesDomainRule(parsed, rule))) {
 		return { ok: false, reason: "Fetching that domain is not allowed." };
 	}
@@ -118,22 +124,62 @@ export function checkFetchUrl(
 	return { ok: true, url: parsed.href };
 }
 
-/** Matches `example.com`, `*.example.com`, or `example.com/path` against a parsed URL. */
+/**
+ * Decodes valid percent-encoded sequences, resolves dot segments (such as `/%2e%2e/admin`),
+ * and collapses repeated slashes while preserving case sensitivity for URL paths.
+ */
+function canonicalizePath(rawPath: string): string {
+	const decode = (input: string) =>
+		input.replace(/(?:%[0-9a-fA-F]{2})+/g, (seq) => {
+			try {
+				return decodeURIComponent(seq);
+			} catch {
+				return seq;
+			}
+		});
+	const decoded = decode(rawPath).replace(/\/+/g, "/");
+	let resolved: string;
+	try {
+		resolved = new URL(decoded.startsWith("/") ? decoded : `/${decoded}`, "http://x").pathname;
+	} catch {
+		resolved = decoded;
+	}
+	return decode(resolved).replace(/\/+/g, "/").replace(/\/+$/, "") || "/";
+}
+
+/** Matches `example.com`, `*.example.com`, Unicode IDNs, or `example.com/path` against a parsed URL. */
 export function matchesDomainRule(url: URL, rawRule: string): boolean {
 	const cleaned = rawRule
 		.trim()
 		.replace(/^https?:\/\//i, "")
 		.replace(/^\*\./, "");
 	if (!cleaned) return false;
-	const slash = cleaned.indexOf("/");
-	const ruleHost = (slash === -1 ? cleaned : cleaned.slice(0, slash)).toLowerCase().replace(/\.$/, "");
-	const rulePath = slash === -1 ? "" : cleaned.slice(slash).replace(/\/+$/, "");
+	let parsedRule: URL;
+	try {
+		parsedRule = new URL(`http://${cleaned}`);
+	} catch {
+		return false;
+	}
+	const ruleHost = parsedRule.hostname.toLowerCase().replace(/\.$/, "");
 	if (!ruleHost) return false;
 	const host = url.hostname.toLowerCase().replace(/\.$/, "");
 	if (host !== ruleHost && !host.endsWith(`.${ruleHost}`)) return false;
-	if (!rulePath) return true;
-	const path = url.pathname.replace(/\/+$/, "") || "/";
+	if (!cleaned.includes("/")) return true;
+	const rulePath = canonicalizePath(parsedRule.pathname);
+	if (rulePath === "/") return true;
+	const path = canonicalizePath(url.pathname);
 	return path === rulePath || path.startsWith(`${rulePath}/`);
+}
+
+function capTitle(raw: unknown): string | null {
+	const text = str(raw);
+	if (!text) return null;
+	const single = text
+		.replace(/[\r\n\t]+/g, " ")
+		.replace(/ {2,}/g, " ")
+		.trim();
+	if (!single) return null;
+	return single.length > MAX_RESULT_TITLE_CHARS ? `${single.slice(0, MAX_RESULT_TITLE_CHARS - 1).trimEnd()}…` : single;
 }
 
 // ---------------------------------------------------------------- truncation and cost
@@ -270,20 +316,28 @@ export function createExaWebTools(apiKey: string, opts: ExaClientOptions = {}): 
 			const cost = microsFromDollars(body.costDollars?.total, EXA_SEARCH_FALLBACK_USD);
 			const rawResults = Array.isArray(body.results) ? (body.results as RawExaResult[]) : [];
 			const results: WebSearchResultItem[] = [];
-			// Keep total snippet size strictly inside SEARCH_RESULT_TOKENS (2 UTF-8 bytes per estimated token).
+			// Keep total result size strictly inside SEARCH_RESULT_TOKENS (2 UTF-8 bytes per estimated token).
 			let remainingBytes = SEARCH_RESULT_TOKENS * 2;
 			for (const item of rawResults) {
-				const url = str(item.url);
-				if (!url) continue;
-				const title = str(item.title);
+				if (results.length >= EXA_SEARCH_RESULTS || remainingBytes <= 0) break;
+				const rawUrl = str(item.url);
+				if (!rawUrl) continue;
+				const urlCheck = checkFetchUrl(rawUrl, callOpts.allowedDomains, callOpts.blockedDomains);
+				if (!urlCheck.ok) continue;
+				const url = urlCheck.url;
+				const title = capTitle(item.title);
 				const publishedRaw = str(item.publishedDate);
 				const publishedDate = publishedRaw ? publishedRaw.slice(0, 10) : null;
+				const headerBytes =
+					Buffer.byteLength(url, "utf8") + Buffer.byteLength(title ?? "", "utf8") + (publishedDate ? 14 : 0) + 24;
+				if (headerBytes > remainingBytes) continue;
+				remainingBytes -= headerBytes;
 				const highlights = Array.isArray(item.highlights)
 					? item.highlights.filter((h): h is string => typeof h === "string" && h.trim() !== "")
 					: [];
 				const rawSnippet = (highlights.length > 0 ? highlights.join("\n…\n") : (str(item.text) ?? "")).trim();
 				const snippet = remainingBytes > 100 ? truncateUtf8Bytes(rawSnippet, remainingBytes) : "";
-				remainingBytes = Math.max(0, remainingBytes - Buffer.byteLength(snippet, "utf8") - 120);
+				remainingBytes = Math.max(0, remainingBytes - Buffer.byteLength(snippet, "utf8") - 8);
 				results.push({ url, title, publishedDate, snippet });
 			}
 			return { results, cost };
@@ -317,11 +371,17 @@ export function createExaWebTools(apiKey: string, opts: ExaClientOptions = {}): 
 				};
 			}
 			const cost = microsFromDollars(body.costDollars?.total, EXA_FETCH_FALLBACK_USD);
+			const finalRawUrl = str(first.url) ?? checked.url;
+			const finalChecked = checkFetchUrl(finalRawUrl, callOpts.allowedDomains, callOpts.blockedDomains);
+			if (!finalChecked.ok) return { ok: false, error: finalChecked.reason, cost };
+			const title = capTitle(first.title);
+			const headerBytes = Buffer.byteLength(finalChecked.url, "utf8") + Buffer.byteLength(title ?? "", "utf8") + 32;
+			const bodyBudget = Math.max(0, maxBytes - headerBytes);
 			return {
 				ok: true,
-				url: str(first.url) ?? checked.url,
-				title: str(first.title),
-				text: truncateUtf8Bytes(text, maxBytes),
+				url: finalChecked.url,
+				title,
+				text: truncateUtf8Bytes(text, bodyBudget),
 				cost,
 			};
 		},

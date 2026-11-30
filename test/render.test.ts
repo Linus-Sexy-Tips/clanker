@@ -1654,3 +1654,19 @@ describe("ThreadedReply", () => {
 		expect(api.threads).toHaveLength(0);
 	});
 });
+
+describe("formatAnswer backtick citation performance", () => {
+	it("handles long unmatched backtick runs in linear time while preserving inline code spans", () => {
+		const webSources = [{ id: 1, url: "https://fluxer.app/", title: "Fluxer", kind: "search" as const }];
+		const start = performance.now();
+		const res = formatAnswer(
+			[{ type: "text", text: `${"`".repeat(64_000)} see \`[1]\` and [1]`, citations: null }],
+			[],
+			webSources,
+		);
+		const elapsed = performance.now() - start;
+		expect(elapsed).toBeLessThan(200);
+		expect(res.text).toContain("`[1]`");
+		expect(res.sources).toEqual([{ url: "https://fluxer.app/", title: "Fluxer" }]);
+	});
+});

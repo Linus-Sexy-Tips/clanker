@@ -133,6 +133,8 @@ export interface FluxerEvents {
 	guildCreate: (guild: GuildInfo) => void;
 	guildDelete: (guildId: string) => void;
 	messageCreate: (msg: ChatMessage) => void;
+	messageUpdate: (ev: { id: string; channelId: string }) => void;
+	messageDelete: (ev: { ids: string[]; channelId: string }) => void;
 	memberUpdate: (ev: { guildId: string; userId: string; roles: string[]; nick: string | null }) => void;
 	memberRemove: (ev: { guildId: string; userId: string }) => void;
 	connection: (state: ConnectionState) => void;
@@ -165,7 +167,7 @@ export interface FluxerApi {
 	leaveGroupDm(channelId: string): Promise<void>;
 	/** Starts a public thread from a message and returns the thread's channel ID (which equals the message ID). */
 	createThread(channelId: string, messageId: string, name: string): Promise<string>;
-	/** The newest `limit` (1-100) messages of a channel, oldest first. */
+	/** The newest `limit` (1-201) messages of a channel, oldest first. */
 	recentMessages(channelId: string, limit: number): Promise<ChatMessage[]>;
 	/** The first `limit` messages of a channel, oldest first. */
 	firstMessages(channelId: string, limit: number): Promise<ChatMessage[]>;
@@ -288,6 +290,8 @@ export type TurnStop =
 	| "refusal"
 	/** pause_turn or web tool loop hit its continuation limit. */
 	| "pause_limit"
+	/** Daily or monthly spending cap was reached before a continuation or web tool call. */
+	| "spend_limit"
 	/** Any other stop (stop_sequence, model_context_window_exceeded, a tool call that couldn't be continued). */
 	| "unexpected";
 

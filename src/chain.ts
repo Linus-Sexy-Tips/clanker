@@ -65,6 +65,8 @@ export interface ChainDeps {
 	fingerprint: string;
 	timezone: string;
 	log: Logger;
+	/** Optional channel allowlist check so `<#channelId>` mentions don't reveal disallowed channel names. */
+	canSeeChannel?: (guildId: string, channelId: string) => boolean;
 }
 
 export interface ChainLimits {
@@ -86,6 +88,10 @@ export type BuildResult =
 			anchorId: string | null;
 			/** Stable opaque session ID for this conversation (derived from its root message ID). */
 			sessionId: string;
+			/** Fluxer message IDs whose content went into this chain (for replay edit/delete invalidation). */
+			sourceIds: string[];
+			/** Non-sliding origin timestamp carried from the replayed anchor, if any. */
+			replayCreatedAt?: number;
 	  }
 	| {
 			ok: false;
@@ -323,9 +329,11 @@ export async function buildChain(
 }
 
 function triggerContext(trigger: ChatMessage, deps: ChainDeps): string {
-	if (trigger.isDm || trigger.guildId === null) return contextLine(trigger, null, null, deps.timezone);
+	if (trigger.isDm || trigger.isGroupDm || trigger.guildId === null) {
+		return contextLine(trigger, null, null, deps.timezone);
+	}
 	const guild = deps.fluxer.guild(trigger.guildId);
-	const channel = deps.fluxer.channelName(trigger.channelId) ?? guild?.channels.get(trigger.channelId) ?? null;
+	const channel = guild?.channels.get(trigger.channelId) ?? null;
 	return contextLine(trigger, guild?.name ?? null, channel, deps.timezone);
 }
 
@@ -488,8 +496,19 @@ async function replay(build: Build, walked: Walk, anchor: Anchor): Promise<Build
 				...turn.messages,
 			];
 	const sessionId = entry.sessionId ?? deriveSessionId(walked.rootId);
+	const sourceIds = [...new Set([...(entry.sourceIds ?? []), anchor.msg.id, ...items.map((item) => item.msg.id)])];
 	logBuilt(build, "replay", items, tokens);
-	return { ok: true, mode: "replay", messages, tokens, count, anchorId: anchor.msg.id, sessionId };
+	return {
+		ok: true,
+		mode: "replay",
+		messages,
+		tokens,
+		count,
+		anchorId: anchor.msg.id,
+		sessionId,
+		sourceIds,
+		...(entry.createdAt !== undefined ? { replayCreatedAt: entry.createdAt } : {}),
+	};
 }
 
 /** Rebuilt mode: the whole chain rendered from Fluxer text. */
@@ -512,6 +531,7 @@ async function rebuild(build: Build, walked: Walk): Promise<BuildResult> {
 		count,
 		anchorId: null,
 		sessionId: deriveSessionId(walked.rootId),
+		sourceIds: [...new Set(walked.items.map((item) => item.msg.id))],
 	};
 }
 
@@ -584,9 +604,14 @@ function renderTurn(build: Build, group: Item[], isNewest: boolean): { message: 
 	return { message: { role: "user", content }, tokens };
 }
 
+/** Neutralizes closing `<message>` tags inside user text so it cannot break out of its delimiter. */
+function escapeMessageTag(text: string): string {
+	return text.replace(/<\/(\s*message\b)/gi, "<\\/$1");
+}
+
 /**
- * "[Name · 2026-11-01 14:05 PST]" and the message text with mentions resolved, then a line per
- * attachment that isn't sent as an image. `failed` marks chosen images that couldn't be loaded.
+ * "[Name · 2026-11-01 14:05 PST]" followed by the delimited message text with mentions resolved,
+ * then a line per attachment that isn't sent as an image. `failed` marks chosen images that couldn't be loaded.
  */
 function userText(
 	build: Build,
@@ -596,8 +621,13 @@ function userText(
 ): string {
 	const { deps } = build;
 	const lines = [`[${displayName(msg.author)} · ${labelTime(msg, deps.timezone)}]`];
-	const content = resolveMentions(msg, (id) => deps.fluxer.channelName(id));
-	if (content.trim() !== "") lines.push(content);
+	const resolveChannel = (id: string): string | undefined => {
+		if (msg.isDm || msg.isGroupDm || !msg.guildId) return undefined;
+		if (deps.canSeeChannel && !deps.canSeeChannel(msg.guildId, id)) return undefined;
+		return deps.fluxer.guild(msg.guildId)?.channels.get(id);
+	};
+	const content = resolveMentions(msg, resolveChannel);
+	if (content.trim() !== "") lines.push(`<message>\n${escapeMessageTag(content)}\n</message>`);
 	let sentImages = 0;
 	for (const a of msg.attachments) {
 		const chosen = images.includes(a);

@@ -4,6 +4,8 @@
 // choose, and raw fields (channel_type, member, absent vs null referenced_message) stay available.
 
 import { randomUUID } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { closeSharedFetch, REST } from "@fluxerjs/rest";
 import { GatewayOpcodes, type GatewayPresenceUpdateData, type GatewaySendPayload, Routes } from "@fluxerjs/types";
 import { GatewayCloseCodes, shouldReconnectOnClose, WebSocketManager } from "@fluxerjs/ws";
@@ -50,15 +52,21 @@ const MAX_FAILURE_RETRIES = 2;
 const FAILURE_RETRY_MS = 1_000;
 const REST_TIMEOUT_MS = 15_000;
 const DOWNLOAD_TIMEOUT_MS = 20_000;
+const MAX_DOWNLOAD_REDIRECTS = 5;
+const MAX_LIST_MESSAGES = 201;
+const THREAD_LOOKUP_LIMIT_PER_MIN = 30;
+const THREAD_LOOKUP_FAIL_TTL_MS = 60_000;
 const MAX_CHANNEL_TYPES = 10_000;
 const MAX_DM_CHANNELS = 10_000;
 /** Channel -> guild and thread -> parent entries. Archived threads pile up; the oldest are looked up again. */
 export const MAX_CACHED_CHANNELS = 50_000;
 const DEFAULT_USER_AGENT = "Clanker (+https://github.com/Linus-Sexy-Tips/clanker)";
+const FLUXER_MEDIA_HOSTS = ["fluxerusercontent.com", "fluxerstatic.com", "fluxer.app"];
+const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 
 /**
- * Dispatches Clanker never uses, dropped by the gateway (Identify `ignored_events`). Messages, guilds,
- * members, channels and threads are kept: they feed triggers, the allowlist and the name caches.
+ * Dispatches Clanker never uses, dropped by the gateway (Identify `ignored_events`). Messages (including
+ * edits and deletes for replay invalidation), guilds, members, channels and threads are kept.
  */
 export const IGNORED_EVENTS: readonly string[] = [
 	"TYPING_START",
@@ -69,9 +77,6 @@ export const IGNORED_EVENTS: readonly string[] = [
 	"MESSAGE_REACTION_REMOVE",
 	"MESSAGE_REACTION_REMOVE_ALL",
 	"MESSAGE_REACTION_REMOVE_EMOJI",
-	"MESSAGE_DELETE",
-	"MESSAGE_DELETE_BULK",
-	"MESSAGE_UPDATE",
 	"VOICE_STATE_UPDATE",
 	"VOICE_SERVER_UPDATE",
 	"CHANNEL_PINS_UPDATE",
@@ -435,6 +440,9 @@ const MemberUpdateSchema = z.object({
 	nick: z.string().nullish(),
 });
 const MemberRemoveSchema = z.object({ guild_id: Id, user: z.object({ id: Id }) });
+const MessageUpdateSchema = z.object({ id: Id, channel_id: Id });
+const MessageDeleteSchema = z.object({ id: Id, channel_id: Id });
+const MessageDeleteBulkSchema = z.object({ ids: z.array(Id), channel_id: Id });
 const ApplicationSchema = z.object({
 	id: Id,
 	bot_public: z.boolean().nullish(),
@@ -630,6 +638,8 @@ class Client implements FluxerClient {
 	private readonly ownsRest: boolean;
 	private readonly gw: GatewayLike;
 	private readonly fetchFn: typeof fetch;
+	private readonly customFetch: boolean;
+	private readonly apiOriginUrl: URL;
 	private readonly shutdown = new AbortController();
 	private readonly listeners = new Map<keyof FluxerEvents, Listener[]>();
 
@@ -663,15 +673,19 @@ class Client implements FluxerClient {
 	private readonly dmChannels = new Map<string, Promise<string>>();
 	private readonly queues = new Map<string, Promise<void>>();
 	private readonly threadLookups = new Map<string, Promise<void>>();
+	private readonly failedThreadLookups = new Map<string, number>();
+	private threadLookupWindow = { start: 0, count: 0 };
 
 	constructor(opts: FluxerClientOptions) {
 		const token = normalizeToken(opts.token);
 		if (!token) throw new Error("the Fluxer bot token is empty");
 		const api = normalizeApiUrl(opts.apiUrl);
+		this.apiOriginUrl = new URL(api);
 		this.log = opts.log;
 		this.clock = opts.clock ?? systemClock;
 		this.ownsRest = opts.rest === undefined;
 		this.rest = opts.rest ?? createRest(token, api, opts.userAgent ?? DEFAULT_USER_AGENT);
+		this.customFetch = opts.fetch !== undefined;
 		this.fetchFn = opts.fetch ?? globalThis.fetch;
 		this.presence = opts.presence ? presencePayload(opts.presence.status, opts.presence.customStatus) : null;
 
@@ -996,6 +1010,15 @@ class Client implements FluxerClient {
 			case "MESSAGE_CREATE":
 				void this.onMessageCreate(d);
 				break;
+			case "MESSAGE_UPDATE":
+				this.onMessageUpdate(d);
+				break;
+			case "MESSAGE_DELETE":
+				this.onMessageDelete(d);
+				break;
+			case "MESSAGE_DELETE_BULK":
+				this.onMessageDeleteBulk(d);
+				break;
 			case "GUILD_MEMBER_UPDATE":
 				this.onMemberUpdate(d);
 				break;
@@ -1190,9 +1213,11 @@ class Client implements FluxerClient {
 			const knownGuild = msg.guildId !== null && this.guilds.has(msg.guildId);
 			if (msg.guildId && knownGuild) setBounded(this.channelGuild, msg.channelId, msg.guildId, MAX_CACHED_CHANNELS);
 			// A thread we haven't seen (archived before we connected, or evicted): find its parent before
-			// anyone checks a channel allowlist against it. Only for cached guilds, which can keep the answer.
+			// anyone checks a channel allowlist against it. Skip ignored authors and bound uncached lookups.
 			const isThread = channelType !== null && THREAD_CHANNEL_TYPES.has(channelType);
-			if (msg.guildId && knownGuild && isThread && !this.threadParents.has(msg.channelId)) {
+			const ignoreAuthor =
+				msg.author.bot || msg.webhookId !== null || msg.author.id === this.user?.id || !msg.isUserMessage;
+			if (msg.guildId && knownGuild && isThread && !ignoreAuthor && !this.threadParents.has(msg.channelId)) {
 				await this.lookupThread(msg.channelId, msg.guildId);
 			}
 			if (this.destroyed || this.fatal) return;
@@ -1202,9 +1227,45 @@ class Client implements FluxerClient {
 		}
 	}
 
+	private onMessageUpdate(d: unknown): void {
+		const r = MessageUpdateSchema.safeParse(d);
+		if (!r.success) {
+			this.malformed("MESSAGE_UPDATE", r.error);
+			return;
+		}
+		this.emit("messageUpdate", { id: r.data.id, channelId: r.data.channel_id });
+	}
+
+	private onMessageDelete(d: unknown): void {
+		const r = MessageDeleteSchema.safeParse(d);
+		if (!r.success) {
+			this.malformed("MESSAGE_DELETE", r.error);
+			return;
+		}
+		this.emit("messageDelete", { ids: [r.data.id], channelId: r.data.channel_id });
+	}
+
+	private onMessageDeleteBulk(d: unknown): void {
+		const r = MessageDeleteBulkSchema.safeParse(d);
+		if (!r.success) {
+			this.malformed("MESSAGE_DELETE_BULK", r.error);
+			return;
+		}
+		if (r.data.ids.length > 0) this.emit("messageDelete", { ids: r.data.ids, channelId: r.data.channel_id });
+	}
+
 	private lookupThread(threadId: string, guildId: string): Promise<void> {
 		const running = this.threadLookups.get(threadId);
 		if (running) return running;
+		const now = this.clock.now();
+		const failedAt = this.failedThreadLookups.get(threadId);
+		if (failedAt !== undefined && now - failedAt < THREAD_LOOKUP_FAIL_TTL_MS) return Promise.resolve();
+		if (now - this.threadLookupWindow.start >= 60_000) this.threadLookupWindow = { start: now, count: 0 };
+		if (this.threadLookupWindow.count >= THREAD_LOOKUP_LIMIT_PER_MIN) {
+			this.log.debug("thread lookup rate limit reached", { channel: threadId });
+			return Promise.resolve();
+		}
+		this.threadLookupWindow.count++;
 		const run = this.fetchThread(threadId, guildId).finally(() => this.threadLookups.delete(threadId));
 		this.threadLookups.set(threadId, run);
 		return run;
@@ -1215,10 +1276,16 @@ class Client implements FluxerClient {
 		try {
 			const raw = await this.rest.get(Routes.channel(threadId), { signal: this.shutdown.signal });
 			const r = ChannelSchema.safeParse(raw);
-			if (r.success) this.rememberChannel(r.data, guildId);
-			else this.log.warn("unexpected channel payload for a thread", { channel: threadId, issues: issuesOf(r.error) });
+			if (r.success) {
+				this.failedThreadLookups.delete(threadId);
+				this.rememberChannel(r.data, guildId);
+			} else {
+				setBounded(this.failedThreadLookups, threadId, this.clock.now(), 1000);
+				this.log.warn("unexpected channel payload for a thread", { channel: threadId, issues: issuesOf(r.error) });
+			}
 		} catch (err) {
 			if (this.destroyed) return;
+			setBounded(this.failedThreadLookups, threadId, this.clock.now(), 1000);
 			this.log.warn("thread lookup failed", { channel: threadId, err: toRequestError("thread lookup", err) });
 		}
 	}
@@ -1463,27 +1530,41 @@ class Client implements FluxerClient {
 		return this.listMessages(channelId, limit, true);
 	}
 
-	/** One page of a channel's messages, oldest first. `fromStart` asks for the oldest ones. */
+	/** One or more pages of a channel's messages, oldest first. `fromStart` asks for the oldest ones. */
 	private async listMessages(channelId: string, limit: number, fromStart: boolean): Promise<ChatMessage[]> {
 		assertId(channelId, "channel");
-		const n = Math.max(1, Math.min(100, Math.floor(limit)));
-		const query = fromStart ? `?limit=${n}&after=0` : `?limit=${n}`;
-		let raw: unknown;
-		try {
-			raw = await this.rest.get(`${Routes.channelMessages(channelId)}${query}`, { signal: this.shutdown.signal });
-		} catch (err) {
-			throw this.requestError("listMessages", err);
-		}
-		if (!Array.isArray(raw)) throw new FluxerRequestError("listMessages: unexpected response", null, null);
+		const wanted = Math.max(1, Math.min(fromStart ? 100 : MAX_LIST_MESSAGES, Math.floor(limit)));
 		const ctx = this.restContext(channelId);
-		const out: ChatMessage[] = [];
-		for (const item of raw) {
-			const parsed = parseMessage(item, ctx, false);
-			if (parsed.ok) out.push(parsed.msg);
+		const seen = new Map<string, ChatMessage>();
+		let before: string | null = null;
+		while (seen.size < wanted) {
+			const pageLimit = Math.min(100, wanted - seen.size);
+			const query = fromStart
+				? `?limit=${pageLimit}&after=0`
+				: before
+					? `?limit=${pageLimit}&before=${before}`
+					: `?limit=${pageLimit}`;
+			let raw: unknown;
+			try {
+				raw = await this.rest.get(`${Routes.channelMessages(channelId)}${query}`, { signal: this.shutdown.signal });
+			} catch (err) {
+				throw this.requestError("listMessages", err);
+			}
+			if (!Array.isArray(raw)) throw new FluxerRequestError("listMessages: unexpected response", null, null);
+			let oldestRawId: string | null = null;
+			for (const item of raw) {
+				const parsed = parseMessage(item, ctx, false);
+				if (!parsed.ok) continue;
+				seen.set(parsed.msg.id, parsed.msg);
+				if (oldestRawId === null || compareIds(parsed.msg.id, oldestRawId) < 0) oldestRawId = parsed.msg.id;
+			}
+			if (fromStart || raw.length < pageLimit || oldestRawId === null || oldestRawId === before) break;
+			before = oldestRawId;
 		}
+		const out = [...seen.values()];
 		// Snowflakes grow with time; sort rather than trust the page order.
 		out.sort((a, b) => compareIds(a.id, b.id));
-		return fromStart ? out.slice(0, n) : out.slice(-n);
+		return fromStart ? out.slice(0, wanted) : out.slice(-wanted);
 	}
 
 	async createThread(channelId: string, messageId: string, name: string): Promise<string> {
@@ -1559,25 +1640,29 @@ class Client implements FluxerClient {
 		return r.data.id;
 	}
 
-	/** Plain fetch without the bot token (attachments live on the media host). */
+	/** Plain fetch without the bot token (attachments live on the media host). Validates every redirect hop. */
 	async download(url: string, maxBytes: number): Promise<{ data: Buffer; contentType: string | null }> {
-		let target: URL;
-		try {
-			target = new URL(url);
-		} catch {
-			throw new FluxerRequestError("download: invalid URL", null, "INVALID_URL");
-		}
-		if (target.protocol !== "https:" && target.protocol !== "http:") {
-			throw new FluxerRequestError("download: only http(s) URLs are allowed", null, "INVALID_URL");
-		}
 		if (!Number.isFinite(maxBytes) || maxBytes < 0) throw new RangeError("download: maxBytes must be >= 0");
+		let target = parseDownloadUrl(url);
+		await this.assertSafeDownloadTarget(target);
 
 		const signal = AbortSignal.any([AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS), this.shutdown.signal]);
 		let res: Response;
-		try {
-			res = await this.fetchFn(target, { signal, redirect: "follow" });
-		} catch (err) {
-			throw this.requestError("download", err);
+		for (let hops = 0; ; hops++) {
+			try {
+				res = await this.fetchFn(target, { signal, redirect: "manual" });
+			} catch (err) {
+				throw this.requestError("download", err);
+			}
+			if (!REDIRECT_STATUSES.has(res.status)) break;
+			await res.body?.cancel().catch(() => {});
+			if (hops >= MAX_DOWNLOAD_REDIRECTS) {
+				throw new FluxerRequestError("download: too many redirects", res.status, "INVALID_URL");
+			}
+			const location = res.headers.get("location");
+			if (!location) throw new FluxerRequestError("download: redirect without Location", res.status, "INVALID_URL");
+			target = parseDownloadUrl(location, target);
+			await this.assertSafeDownloadTarget(target);
 		}
 		if (!res.ok) {
 			await res.body?.cancel().catch(() => {});
@@ -1591,6 +1676,103 @@ class Client implements FluxerClient {
 		const data = await readLimited(res.body, maxBytes);
 		return { data, contentType: mediaType(res.headers.get("content-type")) };
 	}
+
+	private async assertSafeDownloadTarget(target: URL): Promise<void> {
+		if (target.username !== "" || target.password !== "") {
+			throw new FluxerRequestError("download: URLs with credentials aren't allowed", null, "INVALID_URL");
+		}
+		const host = target.hostname.toLowerCase().replace(/\.$/, "");
+		const apiHost = this.apiOriginUrl.hostname.toLowerCase().replace(/\.$/, "");
+		const sameHttpApi = this.apiOriginUrl.protocol === "http:" && target.protocol === "http:" && host === apiHost;
+		if (target.protocol !== "https:" && !sameHttpApi) {
+			throw new FluxerRequestError("download: only https URLs are allowed", null, "INVALID_URL");
+		}
+		if (!sameHttpApi) {
+			if (!host || isIP(host) !== 0 || isBlockedHostname(host)) {
+				throw new FluxerRequestError("download: host isn't allowed", null, "INVALID_URL");
+			}
+			if (matchesHost(apiHost, "fluxer.app") && !FLUXER_MEDIA_HOSTS.some((h) => matchesHost(host, h))) {
+				throw new FluxerRequestError("download: unexpected media host", null, "INVALID_URL");
+			}
+			if (!this.customFetch) {
+				let addrs: Array<{ address: string }>;
+				try {
+					addrs = await lookup(host, { all: true, verbatim: true });
+				} catch (err) {
+					throw this.requestError("download", err);
+				}
+				if (addrs.length === 0 || addrs.some((a) => isNonPublicIp(a.address))) {
+					throw new FluxerRequestError("download: host resolved to a non-public IP", null, "INVALID_URL");
+				}
+			}
+		}
+	}
+}
+
+function parseDownloadUrl(raw: string, base?: URL): URL {
+	let target: URL;
+	try {
+		target = base ? new URL(raw, base) : new URL(raw);
+	} catch {
+		throw new FluxerRequestError("download: invalid URL", null, "INVALID_URL");
+	}
+	if (target.protocol !== "https:" && target.protocol !== "http:") {
+		throw new FluxerRequestError("download: only http(s) URLs are allowed", null, "INVALID_URL");
+	}
+	return target;
+}
+
+function matchesHost(host: string, allowed: string): boolean {
+	return host === allowed || host.endsWith(`.${allowed}`);
+}
+
+function isBlockedHostname(host: string): boolean {
+	return (
+		host === "localhost" ||
+		host.endsWith(".localhost") ||
+		host.endsWith(".local") ||
+		host.endsWith(".internal") ||
+		host.endsWith(".ts.net")
+	);
+}
+
+/** True for loopback, private, link-local, CGNAT, multicast, unspecified, or IPv4-mapped non-public IPs. */
+export function isNonPublicIp(address: string): boolean {
+	const raw =
+		address
+			.toLowerCase()
+			.replace(/^\[|\]$/g, "")
+			.split("%")[0] ?? "";
+	const v4 = raw.startsWith("::ffff:") ? extractMappedIpv4(raw.slice(7)) : isIP(raw) === 4 ? raw : null;
+	if (v4 !== null) {
+		const parts = v4.split(".").map(Number);
+		const [a, b] = parts;
+		if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+		if (a === 0 || a === 10 || a === 127) return true;
+		if (a === 100 && b !== undefined && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
+		if (a === 169 && b === 254) return true; // link-local / cloud metadata
+		if (a === 172 && b !== undefined && b >= 16 && b <= 31) return true;
+		if (a === 192 && b === 168) return true;
+		if (a === 198 && b !== undefined && (b === 18 || b === 19)) return true; // benchmarking
+		if (a !== undefined && a >= 224) return true; // multicast & reserved
+		return false;
+	}
+	if (isIP(raw) !== 6) return true;
+	if (raw === "::" || raw === "::1") return true;
+	const first = parseInt(raw.split(":")[0] || "0", 16);
+	if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+	if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+	if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+	return false;
+}
+
+function extractMappedIpv4(rest: string): string | null {
+	if (isIP(rest) === 4) return rest;
+	const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
+	if (!hex) return null;
+	const hi = parseInt(hex[1] ?? "", 16);
+	const lo = parseInt(hex[2] ?? "", 16);
+	return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
 }
 
 function tooLarge(maxBytes: number): FluxerRequestError {

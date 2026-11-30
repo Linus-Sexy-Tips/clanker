@@ -59,6 +59,8 @@ export class FakeFluxer implements FluxerClient {
 		groupDmCreate: [],
 		guildDelete: [],
 		messageCreate: [],
+		messageUpdate: [],
+		messageDelete: [],
 		memberUpdate: [],
 		memberRemove: [],
 		connection: [],

@@ -64,8 +64,10 @@ export interface AppDeps {
 	clock: Clock;
 	version: string;
 	startedAt: number;
-	/** Quiet time in a Clanker thread before it answers; each new message restarts it (default 3,000 ms). */
+	/** Quiet time in a Clanker thread before it answers; each new message from the same user restarts it (default 3,000 ms). */
 	threadDebounceMs?: number;
+	/** Maximum time a Clanker-thread burst waits before firing even if the user keeps typing (default 5x debounce). */
+	threadMaxWaitMs?: number;
 }
 
 /** What the bot knows about a thread: the message it started from (or its first message), and whose it is. */
@@ -75,15 +77,30 @@ interface ThreadInfo {
 	botThread: boolean;
 }
 
-/** A Clanker thread's pending answer: messages are batched until the thread is quiet. */
-interface ThreadBatch {
-	timer: ReturnType<typeof setTimeout> | null;
-	running: boolean;
-	pending: boolean;
-	/** The latest message from an allowed user: they pay, and get any limit notice. */
+/** One user's pending burst in a Clanker thread, with its own immutable access snapshot. */
+interface ThreadRequest {
+	/** The latest message from this user in the burst: they trigger, pay, and get any limit notice. */
 	payer: ChatMessage;
 	who: AccessResult;
 	place: Place;
+	/** Clock time when this burst started waiting, used to cap debounce starvation. */
+	firstAt: number;
+	/** Transient concurrency retries (busy_user, queue_full, timeout). */
+	retries: number;
+}
+
+/** A Clanker thread's pending turns: bursts are isolated per payer and run FIFO. */
+interface ThreadBatch {
+	timer: ReturnType<typeof setTimeout> | null;
+	running: boolean;
+	queue: ThreadRequest[];
+	/** Bot answers posted for earlier turns in this active batch, to avoid re-answering them for later queued turns. */
+	insertedAnswers: Array<{ afterMsgId: string; botMsgIds: string[] }>;
+}
+
+interface AnswerOutcome {
+	botIds: string[];
+	refusedBySpend: boolean;
 }
 
 interface AnswerOptions {
@@ -98,6 +115,8 @@ interface AnswerOptions {
 type Streamer = ReplyStreamer | ThreadedReply;
 
 const MAX_THREAD_INFO = 1000;
+const MAX_THREAD_QUEUE = 20;
+const MAX_THREAD_RETRIES = 3;
 
 /** Settings key of the personality set with the `personality set` command. */
 export const PERSONALITY_KEY = "personality";
@@ -127,6 +146,8 @@ export class App {
 	private consecutiveFailures = 0;
 	/** Owner alerts sent for failures that last until the owner acts ("auth:<day>"); cleared on success. */
 	private readonly alerted = new Set<string>();
+	/** Models already alerted today for missing cost metadata and fallback prices (not cleared on answer success). */
+	private readonly unpricedAlerted = new Set<string>();
 	/** The owner has been told the ledger can't be written; cleared once a write works again. */
 	private ledgerAlerted = false;
 	private closed = false;
@@ -156,6 +177,14 @@ export class App {
 		fluxer.on("memberUpdate", (e) => access.onMemberUpdate(e.guildId, e.userId, e.roles));
 		fluxer.on("memberRemove", (e) => access.onMemberRemove(e.guildId, e.userId));
 		fluxer.on("messageCreate", (msg) => this.track(this.handleMessage(msg)));
+		fluxer.on("messageUpdate", ({ id }) => {
+			this.d.replay.invalidate([id]);
+			this.invalidateThreadStarter(id);
+		});
+		fluxer.on("messageDelete", ({ ids }) => {
+			this.d.replay.invalidate(ids);
+			for (const id of ids) this.invalidateThreadStarter(id);
+		});
 		log.debug("app attached");
 	}
 
@@ -259,13 +288,19 @@ export class App {
 				if (msg.isGroupDm) await this.enforceGroupDm(msg.channelId);
 				return;
 			}
-			// 3. Trigger.
+			// 3. Trigger (for threads, authorize first so unapproved users never trigger thread metadata REST calls).
 			// The bot's own roles (like the one Fluxer creates on install) count as mentions of the bot.
 			const botRoles = msg.guildId ? fluxer.botRoles(msg.guildId) : [];
-			const thread = msg.isThread ? await this.threadInfo(msg.channelId) : null;
-			if (thread?.botThread) {
-				await this.onBotThreadMessage(msg, place, botRoles);
-				return;
+			let who: AccessResult | null = null;
+			let thread: ThreadInfo | null = null;
+			if (msg.isThread) {
+				who = await access.check(msg);
+				if (!who.allowed) return;
+				thread = await this.threadInfo(msg.channelId);
+				if (thread.botThread) {
+					await this.onBotThreadMessage(msg, who, place, botRoles);
+					return;
+				}
 			}
 			const trigger = detectTrigger(msg, bot.id, botRoles);
 			if (!trigger) return;
@@ -278,7 +313,7 @@ export class App {
 			)
 				return;
 			// 4. Who. Unapproved users are ignored silently.
-			const who = await access.check(msg);
+			who ??= await access.check(msg);
 			if (!who.allowed) return;
 
 			const log = this.d.log.child({
@@ -324,6 +359,9 @@ export class App {
 			try {
 				// Shutting down while this waited in the queue: don't start a paid call that would be cut off.
 				if (this.closed) return;
+				// Re-check access after waiting in the queue in case the user was blocked or had a role revoked.
+				const freshWho = await access.check({ ...msg, memberRoles: null });
+				if (!freshWho.allowed) return;
 				// In another thread there are no replies: the context is the message and the thread's first one.
 				const parents = new Map<string, ChatMessage | null>();
 				if (thread) {
@@ -331,7 +369,13 @@ export class App {
 					parents.set(msg.id, starter);
 					if (starter) parents.set(starter.id, null);
 				}
-				await this.answer(msg, who, place, log, thread ? { parents, inThread: true } : {});
+				await this.answer(
+					msg,
+					{ ...freshWho, roles: [...freshWho.roles] },
+					place,
+					log,
+					thread ? { parents, inThread: true } : {},
+				);
 			} finally {
 				slot.release();
 			}
@@ -346,20 +390,21 @@ export class App {
 		place: Place,
 		log: Logger,
 		opts: AnswerOptions = {},
-	): Promise<void> {
+	): Promise<AnswerOutcome> {
 		const { spend, runner, replay } = this.d;
 		const payer = opts.payer ?? msg;
 		const userId = payer.author.id;
+		const roles = [...who.roles];
 		// Whoever pays picks the tier: model, budgets, daily cap.
-		const tier = this.tierFor(userId, who.roles);
+		const tier = this.tierFor(userId, roles);
 		const pro = tier.name === "pro";
 		if (pro) log.info("pro tier", { model: tier.config.model.name });
 
 		// 8. Spend: the user and the month must both be under their caps. Actual costs are recorded per call.
-		const limit = spend.check(userId, who.roles, pro);
+		const limit = spend.check(userId, roles, pro);
 		if (!limit.ok) {
 			await this.limitNotice(payer, limit, place, log);
-			return;
+			return { botIds: [], refusedBySpend: true };
 		}
 		let outputTokens = 0;
 		/** Calls the API accepted (it sent usage), so their request prefix was valid. */
@@ -373,6 +418,7 @@ export class App {
 				onText: (text: string) => streamer.update(text),
 				onToolStatus: (status: ToolStatus | null) => streamer.status(status),
 			},
+			canSpend: (pendingCost?: Micros) => spend.check(userId, roles, pro, pendingCost).ok,
 			onCallEnd: (usage: Usage | null, model: string, meta?: CallCostMeta) => {
 				// Never throws into the runner: the answer is already paid for and should still be posted.
 				try {
@@ -382,6 +428,7 @@ export class App {
 						const rec = spend.record(userId, msg.guildId, model, usage, pro, meta);
 						log.info("call cost", { cost: rec.cost, month: rec.month });
 						this.ledgerHealth(rec.recorded);
+						if (rec.unpriced) void this.unpricedAlert(model);
 						for (const pct of rec.alerts) void this.monthlyAlert(pct, rec.month);
 					}
 				} catch (err) {
@@ -395,6 +442,7 @@ export class App {
 
 		try {
 			// 7. The reply chain.
+			let builtAt = this.d.clock.now();
 			let built = await buildChain(msg, this.chainDeps(tier), this.chainLimits(tier), { parents: opts.parents });
 			if (!built.ok) {
 				await this.finishNotice(
@@ -402,7 +450,7 @@ export class App {
 					notices.tooLong(tier.config.context.max_messages, tier.config.context.max_chain_tokens),
 				);
 				log.info("chain too long", { messages: built.count, tokens: built.tokens });
-				return;
+				return { botIds: [], refusedBySpend: false };
 			}
 			log.info("chain built", { mode: built.mode, messages: built.count, tokens: built.tokens });
 
@@ -421,8 +469,15 @@ export class App {
 				if (!prefixRejected) throw err;
 				// Replay is append-only by design, so this is a bug; recover by rebuilding from Fluxer text,
 				// and drop the stored turn so later replies don't send it again.
-				log.warn("replayed chain rejected; rebuilding the chain from text", { err, kind: err.kind });
+				log.warn("replayed chain rejected; rebuilding the chain from text", {
+					provider: err.provider,
+					kind: err.kind,
+					status: err.status,
+					requestId: err.requestId,
+				});
+				log.debug("replayed chain rejection detail", { err });
 				if (built.anchorId) replay.delete(built.anchorId);
+				builtAt = this.d.clock.now();
 				built = await buildChain(msg, this.chainDeps(tier), this.chainLimits(tier), {
 					forceRebuild: true,
 					parents: opts.parents,
@@ -432,7 +487,7 @@ export class App {
 						streamer,
 						notices.tooLong(tier.config.context.max_messages, tier.config.context.max_chain_tokens),
 					);
-					return;
+					return { botIds: [], refusedBySpend: false };
 				}
 				result = await runner.run(built.messages, hooks, tier, { sessionId: built.sessionId });
 			}
@@ -451,19 +506,34 @@ export class App {
 					sessionId: built.sessionId,
 					tokens: built.tokens + replayedTurnTokens(result.pieces, outputTokens, result.history),
 					count: built.count + ids.length,
+					sourceIds: built.sourceIds,
+					createdAt: built.replayCreatedAt ?? this.d.clock.now(),
+					builtAt,
 				});
 			}
 			this.consecutiveFailures = 0;
 			this.alerted.clear();
 			log.info("answered", { stop: result.stop, parts: ids.length });
+			return { botIds: ids, refusedBySpend: false };
 		} catch (err) {
-			log.error("answer failed", { err });
+			if (err instanceof ClaudeError) {
+				log.error("answer failed", {
+					provider: err.provider,
+					kind: err.kind,
+					status: err.status,
+					requestId: err.requestId,
+				});
+				log.debug("answer failure detail", { err });
+			} else {
+				log.error("answer failed", { err });
+			}
 			// Only blame the model provider when the model call failed (not, say, fetching the chain from Fluxer).
 			await this.finishNotice(
 				streamer,
 				err instanceof ClaudeError ? notices.unavailable(err.provider) : notices.failed(),
 			);
 			await this.recordFailure(err);
+			return { botIds: [], refusedBySpend: false };
 		} finally {
 			streamer.stop();
 		}
@@ -476,6 +546,7 @@ export class App {
 		const notes: string[] = [];
 		if (result.stop === "max_tokens") notes.push(notices.cutOff());
 		if (result.stop === "pause_limit") notes.push(notices.pauseLimit());
+		if (result.stop === "spend_limit") notes.push(notices.spendLimit());
 		if (result.stop === "unexpected") notes.push(notices.unfinished());
 		const hasText = text.trim().length > 0;
 		if (!hasText) return { text: notes.length > 0 ? notes.join("\n\n") : notices.empty(), hasText };
@@ -524,63 +595,100 @@ export class App {
 		return info;
 	}
 
-	/**
-	 * A message in a Clanker thread. Commands are answered at once. Otherwise every message from an
-	 * allowed user is addressed to the bot: it waits until the thread is quiet, then answers all of
-	 * them in one turn. Messages from others are only context.
-	 */
-	private async onBotThreadMessage(msg: ChatMessage, place: Place, botRoles: readonly string[]): Promise<void> {
-		const { access, fluxer } = this.d;
-		const bot = fluxer.botUser;
-		if (!bot) return;
-		const who = await access.check(msg);
-		if (!who.allowed) return;
-		const log = this.d.log.child({ message: msg.id, user: msg.author.id, guild: msg.guildId, channel: msg.channelId });
-		if (access.isOwner(msg.author.id) || access.isAdmin(msg.author.id)) {
-			const owner = parseOwnerCommand(msg, bot.id, botRoles);
-			if (owner) {
-				this.d.notices.add(msg.id);
-				await this.ownerCommand(owner, msg, log);
-				return;
-			}
+	private invalidateThreadStarter(messageId: string): void {
+		for (const [threadId, info] of this.threadInfos) {
+			if (info.starter?.id === messageId) this.threadInfos.delete(threadId);
 		}
-		const cmd = parseCommand(msg, bot.id, botRoles);
-		if (cmd) {
-			this.d.notices.add(msg.id);
-			await this.command(cmd, msg, who, log);
-			return;
-		}
-		const threadId = msg.channelId;
-		let batch = this.threadBatches.get(threadId);
-		if (!batch) {
-			batch = { timer: null, running: false, pending: false, payer: msg, who, place };
-			this.threadBatches.set(threadId, batch);
-		}
-		batch.payer = msg;
-		batch.who = who;
-		batch.pending = true;
-		log.info("thread message queued", { reason: who.reason });
-		this.restartThreadTimer(threadId, batch);
 	}
 
-	private restartThreadTimer(threadId: string, batch: ThreadBatch): void {
+	/**
+	 * A message in a Clanker thread. Commands obey cooldown and are answered at once. Otherwise
+	 * bursts from the same allowed user are batched until quiet (up to threadMaxWaitMs), while
+	 * different users get separate queued turns so allowances and tiers stay isolated.
+	 */
+	private async onBotThreadMessage(
+		msg: ChatMessage,
+		who: AccessResult,
+		place: Place,
+		botRoles: readonly string[],
+	): Promise<void> {
+		const { access, fluxer, guards } = this.d;
+		const bot = fluxer.botUser;
+		if (!bot) return;
+		const log = this.d.log.child({ message: msg.id, user: msg.author.id, guild: msg.guildId, channel: msg.channelId });
+		const ownerCmd =
+			access.isOwner(msg.author.id) || access.isAdmin(msg.author.id) ? parseOwnerCommand(msg, bot.id, botRoles) : null;
+		const userCmd = ownerCmd ? null : parseCommand(msg, bot.id, botRoles);
+		if (ownerCmd || userCmd) {
+			if (!guards.checkCooldown(msg.author.id)) {
+				if (guards.slowReactionDue(msg.author.id)) await this.react(msg, "🐢", log);
+				return;
+			}
+			this.d.notices.add(msg.id);
+			if (ownerCmd) await this.ownerCommand(ownerCmd, msg, log);
+			else if (userCmd) await this.command(userCmd, msg, who, log);
+			return;
+		}
+
+		const threadId = msg.channelId;
+		const whoSnap: AccessResult = { ...who, roles: [...who.roles] };
+		let batch = this.threadBatches.get(threadId);
+		if (!batch) {
+			batch = { timer: null, running: false, queue: [], insertedAnswers: [] };
+			this.threadBatches.set(threadId, batch);
+		}
+		const tail = batch.queue.at(-1);
+		if (tail && tail.payer.author.id === msg.author.id && tail.retries === 0) {
+			tail.payer = msg;
+			tail.who = whoSnap;
+			tail.place = place;
+			log.info("thread message queued", { reason: who.reason });
+			// Only extend the timer if this burst is at the head; another user's pending burst must not be starved.
+			if (!batch.running && batch.queue.length === 1) this.scheduleThreadTimer(threadId, batch);
+			return;
+		}
+		if (batch.queue.length >= MAX_THREAD_QUEUE) {
+			log.warn("thread queue full; dropping message", { queue: batch.queue.length });
+			if (guards.busyNoticeDue(threadId)) await this.notice(msg, notices.busy(), log);
+			return;
+		}
+		batch.queue.push({ payer: msg, who: whoSnap, place, firstAt: this.d.clock.now(), retries: 0 });
+		log.info("thread message queued", { reason: who.reason });
+		if (!batch.running && !batch.timer) this.scheduleThreadTimer(threadId, batch);
+	}
+
+	private scheduleThreadTimer(threadId: string, batch: ThreadBatch, retryDelayMs?: number): void {
 		if (batch.timer) clearTimeout(batch.timer);
+		const head = batch.queue[0];
+		if (!head) return;
+		const debounceMs = this.d.threadDebounceMs ?? 3000;
+		const maxWaitMs = this.d.threadMaxWaitMs ?? debounceMs * 5;
+		let delay: number;
+		if (retryDelayMs !== undefined) {
+			delay = retryDelayMs;
+		} else {
+			const remainingMax = Math.max(0, maxWaitMs - (this.d.clock.now() - head.firstAt));
+			delay = Math.min(debounceMs, remainingMax);
+		}
 		batch.timer = setTimeout(() => {
 			batch.timer = null;
 			this.fireThread(threadId, batch);
-		}, this.d.threadDebounceMs ?? 3000);
+		}, delay);
 	}
 
 	private fireThread(threadId: string, batch: ThreadBatch): void {
-		if (this.closed || batch.running || !batch.pending) return;
+		if (this.closed || batch.running) return;
+		const req = batch.queue.shift();
+		if (!req) {
+			if (!batch.timer) this.threadBatches.delete(threadId);
+			return;
+		}
 		batch.running = true;
-		batch.pending = false;
 		this.track(
-			this.threadTurn(threadId, batch).finally(() => {
+			this.threadTurn(threadId, batch, req).finally(() => {
 				batch.running = false;
-				// Messages that came in while it answered get their own turn once the thread is quiet again.
-				if (batch.pending) {
-					if (!batch.timer) this.restartThreadTimer(threadId, batch);
+				if (batch.queue.length > 0) {
+					if (!batch.timer) this.scheduleThreadTimer(threadId, batch);
 				} else if (!batch.timer) {
 					this.threadBatches.delete(threadId);
 				}
@@ -588,37 +696,72 @@ export class App {
 		);
 	}
 
-	/** Answers everything said in a Clanker thread since the bot's last answer. */
-	private async threadTurn(threadId: string, batch: ThreadBatch): Promise<void> {
-		const { fluxer, guards } = this.d;
-		const payer = batch.payer;
-		const log = this.d.log.child({ user: payer.author.id, guild: payer.guildId, channel: threadId });
+	/** Answers one user's burst in a Clanker thread, anchored strictly to their message as trigger and payer. */
+	private async threadTurn(threadId: string, batch: ThreadBatch, req: ThreadRequest): Promise<void> {
+		const { access, fluxer, guards } = this.d;
+		const payer = req.payer;
+		const log = this.d.log.child({ message: payer.id, user: payer.author.id, guild: payer.guildId, channel: threadId });
 		try {
+			// Re-check access and roles right before doing work (catches blocks, revokes, and member updates).
+			const freshWho = await access.check({ ...payer, memberRoles: null });
+			if (!freshWho.allowed) return;
+			const who: AccessResult = { ...freshWho, roles: [...freshWho.roles] };
+
+			if (req.retries === 0 && !guards.checkCooldown(payer.author.id)) {
+				if (guards.slowReactionDue(payer.author.id)) await this.react(payer, "🐢", log);
+				return;
+			}
+
 			const info = await this.threadInfo(threadId);
 			const max = this.config.context.max_messages;
-			const fetched = (await fluxer.recentMessages(threadId, Math.min(100, max + 1))).filter((m) => m.isUserMessage);
-			const trigger = fetched.at(-1);
-			// The bot already answered the latest message.
-			if (!trigger || trigger.author.id === fluxer.botUser?.id) return;
-			if (fetched.length > max) {
-				const chainTokens = this.tierFor(payer.author.id, batch.who.roles).config.context.max_chain_tokens;
+			const rawFetched = await fluxer.recentMessages(threadId, max + 1);
+			const fetched = rawFetched.filter((m) => m.isUserMessage);
+			const payerIdx = fetched.findIndex((m) => m.id === payer.id);
+			if (payerIdx === -1) {
+				if (rawFetched.length > max) {
+					const chainTokens = this.tierFor(payer.author.id, who.roles).config.context.max_chain_tokens;
+					await this.notice(payer, notices.tooLong(max, chainTokens), log);
+				}
+				return;
+			}
+			// Anchor strictly at the payer's message so later posts by other (or unapproved) users cannot hijack this turn.
+			const scoped = insertBatchAnswers(fetched, fetched.slice(0, payerIdx + 1), batch.insertedAnswers);
+			if (scoped.length > max || (rawFetched.length > max && payerIdx >= max)) {
+				const chainTokens = this.tierFor(payer.author.id, who.roles).config.context.max_chain_tokens;
 				await this.notice(payer, notices.tooLong(max, chainTokens), log);
 				return;
 			}
 			// No replies in threads: each message follows the one before, the first follows the starter.
 			const parents = new Map<string, ChatMessage | null>();
-			fetched.forEach((m, i) => {
-				parents.set(m.id, i === 0 ? (info.starter?.id === m.id ? null : info.starter) : (fetched[i - 1] ?? null));
+			scoped.forEach((m, i) => {
+				parents.set(m.id, i === 0 ? (info.starter?.id === m.id ? null : info.starter) : (scoped[i - 1] ?? null));
 			});
 			const slot = await guards.enter(payer.author.id);
 			if (!slot.ok) {
-				if (guards.slowReactionDue(payer.author.id)) await this.react(payer, "🐢", log);
+				if (req.retries < MAX_THREAD_RETRIES && !this.closed) {
+					const retryMs = this.d.threadDebounceMs ?? 3000;
+					batch.queue.push({ ...req, who, retries: req.retries + 1 });
+					this.scheduleThreadTimer(threadId, batch, retryMs);
+					return;
+				}
+				if (slot.reason === "busy_user") {
+					if (guards.slowReactionDue(payer.author.id)) await this.react(payer, "🐢", log);
+				} else if (guards.busyNoticeDue(threadId)) {
+					await this.notice(payer, notices.busy(), log);
+				}
 				return;
 			}
 			try {
 				if (this.closed) return;
-				log.info("thread turn", { messages: fetched.length });
-				await this.answer(trigger, batch.who, batch.place, log, { payer, parents, inThread: true });
+				const stillAllowed = await access.check({ ...payer, memberRoles: null });
+				if (!stillAllowed.allowed) return;
+				const finalWho: AccessResult = { ...stillAllowed, roles: [...stillAllowed.roles] };
+				log.info("thread turn", { messages: scoped.length });
+				const outcome = await this.answer(payer, finalWho, req.place, log, { payer, parents, inThread: true });
+				if (outcome.refusedBySpend) this.d.notices.add(payer.id);
+				if (outcome.botIds.length > 0 && batch.queue.length > 0) {
+					batch.insertedAnswers.push({ afterMsgId: payer.id, botMsgIds: outcome.botIds });
+				}
 			} finally {
 				slot.release();
 			}
@@ -647,6 +790,12 @@ export class App {
 			fingerprint: tier.fingerprint,
 			timezone: loaded.config.timezone,
 			log,
+			canSeeChannel: (guildId, channelId) => {
+				const channels = this.config.guilds[guildId]?.channels;
+				if (!channels || channels.length === 0) return true;
+				const parent = fluxer.parentChannel(channelId);
+				return channels.includes(channelId) || (parent !== undefined && channels.includes(parent));
+			},
 		};
 	}
 
@@ -677,6 +826,7 @@ export class App {
 				const channel = await fluxer.openDm(msg.author.id);
 				const sent = await fluxer.sendMessage(channel, {
 					content: spend.limitNotice(res.limit, res.cap, res.resetAt, ""),
+					suppressEmbeds: true,
 				});
 				this.d.notices.add(sent.id);
 				return;
@@ -760,7 +910,11 @@ export class App {
 								}
 							: null,
 						webProvider: config.tools.provider,
-						guilds: Object.keys(config.guilds).map((id) => ({ id, name: fluxer.guild(id)?.name ?? null })),
+						guilds: Object.keys(config.guilds).map((id) => {
+							const raw = fluxer.guild(id)?.name;
+							const clean = raw ? untrustedInline(raw, GUILD_NAME_MAX) : "";
+							return { id, name: clean || null };
+						}),
 						today: store.dayStats(p.day),
 						month: spend.monthTotal(),
 						monthlyCap: spend.monthlyCap,
@@ -974,7 +1128,8 @@ export class App {
 
 	/** "Privacy Guides (1559249183368544256)", or just the ID while the community isn't loaded. */
 	private communityName(guildId: string): string {
-		const name = this.d.fluxer.guild(guildId)?.name;
+		const raw = this.d.fluxer.guild(guildId)?.name;
+		const name = raw ? untrustedInline(raw, GUILD_NAME_MAX) : "";
 		return name ? `${name} (${guildId})` : guildId;
 	}
 
@@ -1066,18 +1221,59 @@ export class App {
 		);
 	}
 
+	/** Alerts the owner once per day per model when neither provider cost metadata nor fallback prices exist. */
+	private async unpricedAlert(model: string): Promise<void> {
+		const key = `${model}:${this.d.spend.periods().day}`;
+		if (this.unpricedAlerted.has(key)) return;
+		if (this.unpricedAlerted.size >= 100) this.unpricedAlerted.clear();
+		this.unpricedAlerted.add(key);
+		await this.alertOwner(
+			`A call to \`${model}\` had no provider cost metadata and no \`[prices."${model}"]\` fallback, so its model cost was recorded as $0. Add fallback prices if you need strict spending caps.`,
+		);
+	}
+
 	/** DMs the owner. Failures are logged, never thrown (the owner may block bot DMs). */
 	async alertOwner(text: string): Promise<void> {
 		const { fluxer, log } = this.d;
 		try {
 			const channel = await fluxer.openDm(this.config.owner_id);
-			const sent = await fluxer.sendMessage(channel, { content: text });
+			const sent = await fluxer.sendMessage(channel, { content: text, suppressEmbeds: true });
 			this.d.notices.add(sent.id);
 			log.info("owner alerted");
 		} catch (err) {
 			log.warn("couldn't DM the owner", { err });
 		}
 	}
+}
+
+/**
+ * Inserts bot answers posted for earlier turns in the same active thread batch right after the
+ * message they answered, so later queued turns see them (and hit replay) without re-answering them.
+ */
+function insertBatchAnswers(
+	fetched: readonly ChatMessage[],
+	scoped: readonly ChatMessage[],
+	inserted: ReadonlyArray<{ afterMsgId: string; botMsgIds: string[] }>,
+): ChatMessage[] {
+	if (inserted.length === 0) return [...scoped];
+	const byId = new Map(fetched.map((m) => [m.id, m]));
+	const present = new Set(scoped.map((m) => m.id));
+	const afterMap = new Map<string, ChatMessage[]>();
+	for (const item of inserted) {
+		const msgs = item.botMsgIds
+			.filter((id) => !present.has(id))
+			.map((id) => byId.get(id))
+			.filter((m): m is ChatMessage => m !== undefined);
+		if (msgs.length > 0) afterMap.set(item.afterMsgId, [...(afterMap.get(item.afterMsgId) ?? []), ...msgs]);
+	}
+	if (afterMap.size === 0) return [...scoped];
+	const out: ChatMessage[] = [];
+	for (const m of scoped) {
+		out.push(m);
+		const extra = afterMap.get(m.id);
+		if (extra) out.push(...extra);
+	}
+	return out;
 }
 
 /** Where a failed answer went wrong, for the owner alert. */

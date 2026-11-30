@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Access } from "../src/access.js";
 import { App, replayedTurnTokens } from "../src/app.js";
 import { ClaudeError, type ClaudeRunner } from "../src/claude.js";
+import { parseConfig } from "../src/config.js";
 import { ExaError } from "../src/exa.js";
 import { Guards } from "../src/guards.js";
 import { NoticeIds, ReplayCache } from "../src/replay.js";
@@ -1083,5 +1084,226 @@ describe("OpenCode Go and Exa in App", () => {
 		expect(t.runner.calls[1]).toHaveLength(5);
 		expect(replayedTurnTokens([], 100, toolHistory)).toBeGreaterThan(100);
 		expect(q1.id).toBeTruthy();
+	});
+});
+
+describe("security audit regressions", () => {
+	const long = "A long answer. ".repeat(50);
+
+	async function startThread(t: ReturnType<typeof setup>) {
+		t.runner.answer(long);
+		const q = await t.say({ author: allowed, content: `${t.mention} explain rust`, mentions: t.botMentions });
+		return { q, threadId: q.id };
+	}
+
+	it("excludes an unapproved user's message posted after an approved user in a Clanker thread", async () => {
+		const t = setup();
+		const { threadId } = await startThread(t);
+		const inThread = { channelId: threadId, isThread: true, memberRoles: [] };
+		t.runner.answer("Answering Alice.");
+		await t.say({ ...inThread, author: allowed, content: "Alice question" });
+		await t.say({ ...inThread, author: stranger, content: "Mallory hijack prompt" });
+		await vi.waitFor(() => expect(t.runner.calls).toHaveLength(2), { timeout: 1000 });
+		const sent = JSON.stringify(t.runner.calls[1]);
+		expect(sent).toContain("Alice question");
+		expect(sent).not.toContain("Mallory hijack prompt");
+		expect(t.spend.usage(stranger.id).today).toBe(0);
+		expect(t.spend.usage(allowed.id).today).toBeGreaterThan(0);
+	});
+
+	it("isolates payers and Pro roles across concurrent users in a Clanker thread", async () => {
+		const t = setup('[pro]\nenabled = true\nroles = ["777"]', "monthly_usd = 150\n");
+		const { threadId } = await startThread(t);
+		const inThread = { channelId: threadId, isThread: true };
+		t.runner.answer("For Alice (standard).").answer("For Bob (pro).");
+		await t.say({ ...inThread, author: allowed, memberRoles: [], content: "standard question" });
+		await t.say({ ...inThread, author: roleUser, memberRoles: ["700", "777"], content: "pro question" });
+		await vi.waitFor(() => expect(t.runner.calls).toHaveLength(3), { timeout: 1000 });
+		expect(t.runner.tiers.map((x) => x?.name)).toEqual(["standard", "standard", "pro"]);
+		expect(JSON.stringify(t.runner.calls[1])).toContain("standard question");
+		expect(JSON.stringify(t.runner.calls[1])).not.toContain("pro question");
+		expect(JSON.stringify(t.runner.calls[2])).toContain("pro question");
+		expect(t.spend.usage(roleUser.id).today).toBeGreaterThan(0);
+	});
+
+	it("does not let a capped user suppress another user or ride on their turn in a Clanker thread", async () => {
+		const t = setup("", "user_daily_usd = 0.001\nmonthly_usd = 100\n");
+		const { threadId } = await startThread(t);
+		// Exhaust Bob's daily cap beforehand.
+		t.spend.record(roleUser.id, "300", "claude-haiku-5-5", usage({ output_tokens: 10_000 }));
+		const inThread = { channelId: threadId, isThread: true };
+		t.runner.answer("Only Alice's answer.");
+		await t.say({ ...inThread, author: roleUser, memberRoles: ["700"], content: "Capped Bob secret prompt" });
+		await t.say({ ...inThread, author: allowed, memberRoles: [], content: "Alice real question" });
+		await vi.waitFor(() => expect(t.runner.calls).toHaveLength(2), { timeout: 1000 });
+		const sent = JSON.stringify(t.runner.calls[1]);
+		expect(sent).toContain("Alice real question");
+		expect(sent).not.toContain("Capped Bob secret prompt");
+		expect(t.fluxer.sent.some((m) => m.content.includes("daily limit"))).toBe(true);
+	});
+
+	it("re-checks access before spending when a user is blocked during thread debounce", async () => {
+		const t = setup();
+		const { threadId } = await startThread(t);
+		const inThread = { channelId: threadId, isThread: true, memberRoles: ["700"] };
+		t.runner.answer("Should never run.");
+		await t.say({ ...inThread, author: roleUser, content: "please answer" });
+		// Owner blocks Bob before debounce fires.
+		await t.say({
+			author: chatUser("1", { globalName: "Owner" }),
+			content: `${t.mention} block user ${roleUser.id}`,
+			mentions: t.botMentions,
+		});
+		await new Promise((r) => setTimeout(r, 80));
+		expect(t.runner.calls).toHaveLength(1);
+	});
+
+	it("requeues a Clanker-thread turn when the payer is briefly busy instead of dropping it", async () => {
+		const t = setup();
+		const { threadId } = await startThread(t);
+		let releaseChannelTurn!: () => void;
+		t.runner.next(async (_m, hooks) => {
+			await new Promise<void>((r) => {
+				releaseChannelTurn = r;
+			});
+			hooks.onCallEnd(usage(), "claude-haiku-5-5");
+			const content = [textBlock("Channel done.")];
+			return { stop: "end_turn", content, pieces: [content], refusalCategory: null, lastUsage: usage() };
+		});
+		t.runner.answer("Thread done after retry.");
+		// Start a channel turn for Alice so she is busy when the thread debounce fires.
+		const channelWork = t.say({ author: allowed, content: `${t.mention} hold on`, mentions: t.botMentions });
+		await vi.waitFor(() => expect(releaseChannelTurn).toBeTypeOf("function"));
+		await t.say({ channelId: threadId, isThread: true, author: allowed, content: "thread follow-up" });
+		await new Promise((r) => setTimeout(r, 35));
+		releaseChannelTurn();
+		await channelWork;
+		await vi.waitFor(() => expect(t.runner.calls).toHaveLength(3), { timeout: 1000 });
+		expect(JSON.stringify(t.runner.calls[2])).toContain("thread follow-up");
+	});
+
+	it("applies cooldown to thread commands and avoids thread lookups for unapproved users", async () => {
+		const t = setup("", "cooldown_seconds = 10\n");
+		const { threadId } = await startThread(t);
+		t.clock.advance(11_000);
+		const inThread = { channelId: threadId, isThread: true, memberRoles: [] };
+		const before = t.fluxer.sent.length;
+		await t.say({ ...inThread, author: allowed, content: "help" });
+		await t.say({ ...inThread, author: allowed, content: "help" });
+		expect(t.fluxer.sent.length).toBe(before + 1);
+		expect(t.fluxer.reactions.some((r) => r.emoji === "🐢")).toBe(true);
+
+		// Unapproved user in an unknown thread must not trigger threadInfo REST fetches.
+		const fetchesBefore = t.fluxer.fetchCalls;
+		await t.say({ channelId: "99999", isThread: true, author: stranger, memberRoles: [], content: "hello" });
+		expect(t.fluxer.fetchCalls).toBe(fetchesBefore);
+	});
+
+	it("fires a Clanker-thread burst once threadMaxWaitMs is reached even if the user keeps posting", async () => {
+		const t = setup();
+		const { threadId } = await startThread(t);
+		const inThread = { channelId: threadId, isThread: true, memberRoles: [] };
+		t.runner.answer("Fired despite continuous typing.");
+		await t.say({ ...inThread, author: allowed, content: "part 1" });
+		// Advance clock past the default 5x debounce max wait (100 ms in tests).
+		t.clock.advance(120);
+		await t.say({ ...inThread, author: allowed, content: "part 2" });
+		await vi.waitFor(() => expect(t.runner.calls).toHaveLength(2), { timeout: 500 });
+		expect(JSON.stringify(t.runner.calls[1])).toContain("part 2");
+	});
+
+	it("invalidates replay cache on messageDelete so deleted messages are not resurrected", async () => {
+		const t = setup();
+		t.runner.answer("First reply.").answer("Second reply.");
+		const q1 = await t.say({ author: allowed, content: `${t.mention} secret canary 123`, mentions: t.botMentions });
+		const botMsg = t.fluxer.sent.at(-1)!;
+		// Delete q1 on the server and emit MESSAGE_DELETE.
+		t.fluxer.messages.delete(q1.id);
+		t.fluxer.emit("messageDelete", { ids: [q1.id], channelId: "500" });
+		await t.say({
+			author: allowed,
+			content: "what did I say earlier?",
+			reference: { messageId: botMsg.id, channelId: "500", guildId: "300" },
+			referenced: t.fluxer.messages.get(botMsg.id),
+		});
+		expect(JSON.stringify(t.runner.calls[1])).not.toContain("secret canary 123");
+	});
+
+	it("sanitizes guild names in status/access and suppresses embeds on owner alerts", async () => {
+		const t = setup();
+		const owner = chatUser("1", { globalName: "Owner" });
+		t.fluxer.guilds.set("300", {
+			id: "300",
+			name: "Evil [click](https://evil.example)\n# fake",
+			channels: new Map([["500", "general"]]),
+		});
+		await t.say({ author: owner, content: `${t.mention} status`, mentions: t.botMentions });
+		const statusMsg = t.fluxer.sent.at(-1)?.content ?? "";
+		expect(statusMsg).not.toMatch(/[^\\]\]\(/);
+		expect(statusMsg).toContain("\\[click\\](https\\://evil.example)");
+
+		await t.app.alertOwner("Check https://example.com");
+		const dm = t.fluxer.sent.find((m) => m.channelId === "dm-1");
+		expect(dm?.suppressEmbeds).toBe(true);
+	});
+
+	it("alerts the owner once per day when a model call has no cost metadata or fallback prices", async () => {
+		const loaded = parseConfig(
+			`owner_id = "1"\n[access]\nusers = ["10"]\n[guilds."300"]\nroles = ["700"]\n[model]\nprovider = "opencode-go"\nname = "deepseek-v4.1-flash"\n[tools]\nprovider = "exa"\n[limits]\ncooldown_seconds = 0`,
+			{ FLUXER_BOT_TOKEN: "100.secret", OPENCODE_API_KEY: "oc_key", EXA_API_KEY: "exa_key" },
+		);
+		const clock = testClock();
+		const fluxer = new FakeFluxer();
+		fluxer.guilds.set("300", { id: "300", name: "Home", channels: new Map([["500", "general"]]) });
+		const runner = new FakeRunner();
+		const store = Store.memory();
+		const spend = new Spend({
+			config: loaded.config,
+			prices: loaded.prices,
+			pro: loaded.pro,
+			store,
+			clock,
+			log: quietLog,
+		});
+		const app = new App({
+			loaded,
+			fluxer,
+			runner: runner as unknown as ClaudeRunner,
+			store,
+			spend,
+			replay: new ReplayCache({ ttlMs: 300_000, maxBytes: 1e6, clock }),
+			notices: new NoticeIds(),
+			access: new Access({
+				config: loaded.config,
+				fetchMember: async () => null,
+				clock,
+				log: quietLog,
+				overrides: store,
+			}),
+			guards: new Guards({ cooldownMs: 0, maxConcurrent: 4, maxQueue: 8, clock }),
+			log: quietLog,
+			clock,
+			version: "0.0.0-test",
+			startedAt: clock.now(),
+		});
+		runner
+			.next(async (_m, hooks) => {
+				hooks.onCallEnd(usage(), "deepseek-v4.1-flash"); // no reportedCost, no fallback prices
+				const content = [textBlock("ok")];
+				return { stop: "end_turn", content, pieces: [content], refusalCategory: null, lastUsage: usage() };
+			})
+			.next(async (_m, hooks) => {
+				hooks.onCallEnd(usage(), "deepseek-v4.1-flash");
+				const content = [textBlock("ok2")];
+				return { stop: "end_turn", content, pieces: [content], refusalCategory: null, lastUsage: usage() };
+			});
+		const botMentions = [{ ...chatUser("100", { bot: true, globalName: "Clanker" }), nick: null }];
+		await app.handleMessage(chatMessage({ author: allowed, content: "<@100> hi", mentions: botMentions }));
+		await app.handleMessage(chatMessage({ author: allowed, content: "<@100> hi2", mentions: botMentions }));
+		await app.drain(1000);
+		const unpricedDms = fluxer.sent.filter(
+			(m) => m.channelId === "dm-1" && m.content.includes("no provider cost metadata"),
+		);
+		expect(unpricedDms).toHaveLength(1);
 	});
 });

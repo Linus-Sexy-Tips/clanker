@@ -101,18 +101,18 @@ export class Spend {
 	}
 
 	/**
-	 * Whether a request may start: what the user spent today and everyone spent this month, both
-	 * below their caps. Costs are only known afterwards, so the last request can go over a cap.
+	 * Whether a request or continuation may start: what the user spent today and everyone spent this
+	 * month (plus any unrecorded in-turn pending cost), both below their caps.
 	 * `pro`: the user is on the pro tier (its daily cap).
 	 */
-	check(userId: string, roles: string[], pro = false): LimitCheck {
+	check(userId: string, roles: string[], pro = false, pendingCost: Micros = 0): LimitCheck {
 		const p = this.periods();
 		const monthCap = this.monthlyCap;
-		if (this.monthSpend(p.month) >= monthCap) {
+		if (this.monthSpend(p.month) + pendingCost >= monthCap) {
 			return { ok: false, limit: "monthly", cap: monthCap, resetAt: p.monthResetAt };
 		}
 		const dayCap = this.userCap(userId, roles, pro);
-		if (this.userDaySpend(userId, p.day) >= dayCap) {
+		if (this.userDaySpend(userId, p.day) + pendingCost >= dayCap) {
 			return { ok: false, limit: "daily", cap: dayCap, resetAt: p.dayResetAt };
 		}
 		return { ok: true };
@@ -120,7 +120,8 @@ export class Spend {
 
 	/**
 	 * Records the actual cost of one call, at the tier's prices or provider-reported cost. Returns the
-	 * monthly alerts due for the first time this month: 80 at 80% of the cap, 100 once spend reaches it.
+	 * monthly alerts due for the first time this month: 80 at 80% of the cap, 100 once spend reaches it,
+	 * and `unpriced` when neither provider-reported cost nor fallback prices were available.
 	 */
 	record(
 		userId: string,
@@ -129,9 +130,14 @@ export class Spend {
 		usage: Usage,
 		pro = false,
 		meta?: CallCostMeta,
-	): { cost: Micros; month: Micros; alerts: Array<80 | 100>; recorded: boolean } {
+	): { cost: Micros; month: Micros; alerts: Array<80 | 100>; recorded: boolean; unpriced: boolean } {
 		const now = this.opts.clock.now();
-		const cost = costOf(usage, pro && this.opts.pro ? this.opts.pro.prices : this.opts.prices, meta);
+		const tierPrices = pro && this.opts.pro ? this.opts.pro.prices : this.opts.prices;
+		const unpriced = meta?.reportedCost === undefined && tierPrices === null;
+		if (unpriced) {
+			this.opts.log.warn("no cost metadata or fallback prices for call; recorded model cost as $0", { model, userId });
+		}
+		const cost = costOf(usage, tierPrices, meta);
 		const day = dayKey(now, this.tz);
 		const monthK = monthKey(now, this.tz);
 		const ocTokens = meta?.opencode?.tokens;
@@ -170,7 +176,7 @@ export class Spend {
 			this.opts.log.error("couldn't record a monthly alert", { err });
 			alerts.length = 0;
 		}
-		return { cost, month, alerts, recorded };
+		return { cost, month, alerts, recorded, unpriced };
 	}
 
 	/** Writes the rows held back earlier, then `row`. False (and `row` held back) if the ledger can't be written. */

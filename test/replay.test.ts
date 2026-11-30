@@ -84,6 +84,41 @@ describe("ReplayCache", () => {
 		expect(r.bytes).toBe(0);
 		r.delete("zzz");
 	});
+
+	it("invalidates entries by source message ID and blocks stale in-flight sets", () => {
+		const c = clock();
+		const r = new ReplayCache({ ttlMs: 10_000, maxBytes: 1e9, clock: c });
+		r.set(["b1"], { ...entry("fp", "one"), sourceIds: ["u1", "u2"] });
+		r.set(["b2"], { ...entry("fp", "two"), sourceIds: ["u2", "b1", "u3"] });
+		r.set(["b3"], { ...entry("fp", "other"), sourceIds: ["u9"] });
+
+		c.advance(10);
+		r.invalidate(["u1"]);
+		expect(r.get("b1", "fp")).toBeUndefined();
+		expect(r.get("b2", "fp")).toBeDefined();
+		expect(r.get("b3", "fp")).toBeDefined();
+
+		r.invalidate(["u2"]);
+		expect(r.get("b2", "fp")).toBeUndefined();
+		expect(r.get("b3", "fp")).toBeDefined();
+
+		// An entry built before u1 was invalidated must not be cached once the in-flight call finishes.
+		r.set(["b4"], { ...entry("fp", "stale"), sourceIds: ["u1"], builtAt: 5 });
+		expect(r.get("b4", "fp")).toBeUndefined();
+	});
+
+	it("enforces a non-sliding maximum lifetime even when entries are repeatedly used", () => {
+		const c = clock();
+		const r = new ReplayCache({ ttlMs: 1000, maxLifetimeMs: 2500, maxBytes: 1e9, clock: c });
+		r.set(["m1"], entry());
+		c.advance(900);
+		expect(r.get("m1", "fp")).toBeDefined();
+		c.advance(900);
+		expect(r.get("m1", "fp")).toBeDefined();
+		c.advance(800); // total 2600 > maxLifetimeMs 2500, though only 800 since last use
+		expect(r.get("m1", "fp")).toBeUndefined();
+		expect(r.size).toBe(0);
+	});
 });
 
 describe("NoticeIds", () => {

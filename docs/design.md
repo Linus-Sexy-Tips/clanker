@@ -72,8 +72,11 @@ The owner gets a DM:
 - on leaving an unlisted community, quoting its name as plain text (at most 3 an hour)
 - when Anthropic, OpenCode Go, or Exa rejects an API key or refuses a request over a spend, allowance, or credit limit (once per provider and kind per day)
 - when the ledger can't be written (once until a write works again)
+- when a call has neither provider cost metadata nor fallback prices (once per model per day)
 - after 3 failed answers in a row
 - for each change an admin makes
+
+Owner alert DMs suppress embeds and sanitize untrusted community names as plain text.
 
 ## Triggers and commands
 
@@ -105,7 +108,7 @@ Rendering rules:
 
 - Bot answers become `assistant` turns and everything else becomes `user` turns. Same-side messages merge, and notices and command replies are skipped.
 - A chain that starts with an assistant turn gets `[Earlier messages aren't available.]` as its first user turn.
-- Labels use fixed facts, such as `[Alice · 2026-11-01 14:05 PST]`, so a message always renders the same. Names use `global_name`, else `username`, and mentions resolve to names.
+- Labels use fixed facts, such as `[Alice · 2026-11-01 14:05 PST]`, with each message's text delimited inside `<message>...</message>` tags (escaping closing tags) so a message always renders the same and cannot forge labels. Names use `global_name`, else `username`. Channel mentions resolve only within the current community and its allowed channels, and never in DMs.
 - Messages from unapproved users in the chain are included and labelled like the rest.
 - Up to `context.max_images` (4) PNG, JPEG, GIF, or WebP images go as base64, newest first, each up to 5 MiB and 8,000 pixels a side. Other files are listed by name, type, and size.
 
@@ -126,8 +129,8 @@ Both providers send adaptive thinking (`display: "omitted"`), configurable `effo
 
 - `tools.provider = "anthropic"` (default): uses Anthropic's server-side `web_search_20260318` (3 uses, US$0.01 each) and `web_fetch_20260318` (3 uses, 10,000 tokens a page, citations on), both with `allowed_callers: ["direct"]`. This works only when every active tier uses `model.provider = "anthropic"`.
 - `tools.provider = "exa"`: defines `web_search` and `web_fetch` as client tools and runs them against `https://api.exa.ai` using `EXA_API_KEY`. This works with both Anthropic and OpenCode Go models.
-  - `web_search` calls `POST /search` (`type: "auto"`, up to 8 results, 1,000-character `highlights` per result) and passes `allowed_domains`, `blocked_domains`, and `user_location.country`. Total snippet size is capped inside `SEARCH_RESULT_TOKENS`.
-  - `web_fetch` validates the URL (http/https only, no embedded credentials) and enforces `allowed_domains` and `blocked_domains` locally before calling `POST /contents` with `maxAgeHours: 24` and a character limit matching `max_content_tokens`.
+  - `web_search` calls `POST /search` (`type: "auto"`, up to 8 results, 1,000-character `highlights` per result) and passes `allowed_domains`, `blocked_domains`, and `user_location.country`. Returned URLs are filtered locally against the same domain rules, metadata is capped, and total result size stays inside `SEARCH_RESULT_TOKENS`.
+  - `web_fetch` restricts fetches to exact URLs that appeared in the conversation or in `web_search` results, validates the URL (http/https only, no embedded credentials, canonicalized paths and IDN rules) against `allowed_domains` and `blocked_domains` before calling `POST /contents` with `maxAgeHours: 24` and a character limit matching `max_content_tokens`, and revalidates the final redirect URL returned by Exa.
   - Clanker enforces `max_uses` per turn for each tool, shows the same live status lines in Fluxer (`🔎 searching:` / `📄 reading:`), and numbers results like `[1]` so the model cites them inline.
 
 ### Pro tier
@@ -163,8 +166,9 @@ Fixed text (`src/prompt.ts` or `model.system_prompt_file`) contains nothing per-
 - `max_tokens` posts the text with a cut-off note. Web tool errors are returned to the model as tool errors so it can still answer.
 - Any other stop (`stop_sequence`, `model_context_window_exceeded`) posts the text with an early-stop note.
 - The SDK retries 408, 409, 429, 5xx, and connection errors twice before the response starts. Clanker retries a broken stream once if no content had arrived.
-- Each call's deadline is 60 s + 20 ms per `max_tokens` + 10 s per allowed web tool use, at least 180 s (280 s by default).
-- A failed answer posts a provider-unavailable notice for model provider errors or a generic error notice otherwise. A replayed chain rejected with HTTP 400 rebuilds from text and retries once.
+- Each call's deadline is 60 s + 20 ms per `max_tokens` + 10 s per allowed web tool use, at least 180 s (280 s by default). An overall turn deadline caps multi-call turns at twice one call's deadline (up to 30 minutes).
+- Actual spend is rechecked before every continuation, retry, and Exa tool call. Reaching a cap mid-turn stops the turn early with a note.
+- A failed answer posts a provider-unavailable notice for model provider errors or a generic error notice otherwise. Raw provider error strings stay at debug level only. A replayed chain rejected with HTTP 400 rebuilds from text and retries once.
 
 ## Prompt caching
 
@@ -177,7 +181,7 @@ Prompt caches reuse an opening only when it is byte-identical (`tools` → `syst
    - Entries match only the same provider, model, effort, `max_tokens`, tools, system TTL, and prompt.
    - A replay over the chain limits rebuilds from text, costing one cache miss.
    - A 5-minute breakpoint on the last stored user turn (or last `tool_result` user turn) keeps the 20-block lookback from missing it.
-   - Entries live `cache.replay_ttl_seconds` (300) after last use, within 2,000 entries and `cache.replay_max_mb` (64).
+   - Entries live `cache.replay_ttl_seconds` (300) after last use, within a non-sliding maximum lifetime of 4× that TTL, 2,000 entries, and `cache.replay_max_mb` (64). `MESSAGE_UPDATE`, `MESSAGE_DELETE`, and `MESSAGE_DELETE_BULK` invalidate every replay entry containing an affected Fluxer message ID.
 
 Haiku 5.5 cache reads cost 0.1× input, 5-minute writes 1.25×, and 1-hour writes 2×. On OpenCode Go, the per-conversation `x-opencode-session` header routes follow-ups to the same backend cache.
 
@@ -185,7 +189,7 @@ Haiku 5.5 cache reads cost 0.1× input, 5-minute writes 1.25×, and 1-hour write
 
 Long answers in a community channel move to a thread: text is held back (tool status lines still show) until the answer finishes or passes `replies.thread_after_chars` (default 500). A long answer starts a thread on the question, deletes the status message, and streams there so the channel stays uncluttered. Without permission to start threads, it posts in the channel. When walking a chain, a message with such a thread (or an older pointer reply) reads the answer from the thread.
 
-In threads started by Clanker (or on one of its messages), every message from an allowed user addresses the bot. Clanker waits until the thread is quiet for 3 seconds (restarting on each new message), then answers everything since its last reply in one turn. Messages from other users in the thread are context only. In other threads, only mentions trigger the bot, and context is that message plus the thread's first message.
+In threads started by Clanker (or on one of its messages), every message from an allowed user addresses the bot. Consecutive messages from the same allowed user batch until quiet for 3 seconds (up to a 15-second max wait so continuous typing can't starve the thread), while different users get separate queued turns so tiers and allowances stay isolated. Each turn is anchored to its payer's message (excluding later posts), rechecks access and cooldown before spending, and requeues transient concurrency rejections up to 3 times. In other threads, only mentions trigger the bot, and context is that message plus the thread's first message. Unapproved users never trigger thread metadata lookups.
 
 - A typing indicator repeats every 8 seconds until the first post.
 - The first text posts as a reply, then edits at most every 1.5 seconds. It pings the author only in communities.
@@ -222,7 +226,7 @@ For Exa, cost comes from each `/search` or `/contents` response's `costDollars.t
 - Pro users per day: US$10.00 (`pro.user_daily_usd`), unless an override is higher. A pro user who reaches it waits for the next day, with no fallback to the standard tier.
 - All users per month: US$100.00 (`limits.monthly_usd`).
 
-Days start at midnight in `timezone`, and months start on the 1st. A request starts if the user's spend today and everyone's spend this month are both below their caps. Actual cost is recorded per API call once known, with no advance cost estimates, so requests running when a cap is reached can go slightly over it. A cap of 0 blocks. If the ledger can't be written, costs are held in memory, still count, and flush once a write succeeds.
+Days start at midnight in `timezone`, and months start on the 1st. A request starts if the user's spend today and everyone's spend this month are both below their caps, and each continuation, retry, or Exa tool call rechecks actual spend before starting. Actual cost is recorded per API call once known, with no advance cost estimates, so an in-flight call or concurrent turns can still overshoot slightly. A cap of 0 blocks. If the ledger can't be written, costs are held in memory, still count, and flush once a write succeeds.
 
 ### Typical costs
 

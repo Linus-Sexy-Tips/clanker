@@ -23,4 +23,40 @@ describe("logger", () => {
 		});
 		expect(JSON.parse(lines[1] as string).err).toEqual({ name: "Error", message: "boom", status: 500 });
 	});
+
+	it("redacts secret keys recursively and scrubs provider error messages above debug", () => {
+		const infoLines: string[] = [];
+		const debugLines: string[] = [];
+		const infoLog = createLogger({ level: "info", write: (l) => infoLines.push(l), clock: { now: () => 0 } });
+		const debugLog = createLogger({ level: "debug", write: (l) => debugLines.push(l), clock: { now: () => 0 } });
+
+		infoLog.info("nested", {
+			headers: { "x-api-key": "secret-1", Authorization: "Bearer s2" },
+			nested: [{ authToken: "s3", inputTokens: 42, outputTokens: 10 }],
+		});
+		const providerErr = Object.assign(new Error("prompt echo: TOP_SECRET_TEXT"), {
+			name: "ClaudeError",
+			provider: "anthropic",
+			kind: "invalid_request",
+			status: 400,
+			requestId: "req_1",
+		});
+		infoLog.error("provider failed", { err: providerErr });
+		debugLog.error("provider failed", { err: providerErr });
+
+		const nested = JSON.parse(infoLines[0] as string);
+		expect(nested.headers).toEqual({ "x-api-key": "[redacted]", Authorization: "[redacted]" });
+		expect(nested.nested).toEqual([{ authToken: "[redacted]", inputTokens: 42, outputTokens: 10 }]);
+
+		const scrubbed = JSON.parse(infoLines[1] as string);
+		expect(scrubbed.err).toEqual({
+			name: "ClaudeError",
+			provider: "anthropic",
+			kind: "invalid_request",
+			status: 400,
+			requestId: "req_1",
+		});
+		expect(infoLines.join("\n")).not.toContain("TOP_SECRET_TEXT");
+		expect(JSON.parse(debugLines[0] as string).err.message).toBe("prompt echo: TOP_SECRET_TEXT");
+	});
 });

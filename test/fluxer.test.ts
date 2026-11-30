@@ -12,6 +12,7 @@ import {
 	type GatewayFactoryOptions,
 	type GatewayLike,
 	IGNORED_EVENTS,
+	isNonPublicIp,
 	MAX_CACHED_CHANNELS,
 	normalizeApiUrl,
 	normalizeGatewayUrl,
@@ -1012,7 +1013,7 @@ describe("download", () => {
 		const [target, init] = fetchMock.mock.calls[0] as unknown as [URL, RequestInit];
 		expect(String(target)).toBe(URL_OK);
 		expect(init.signal).toBeInstanceOf(AbortSignal);
-		expect(init.redirect).toBe("follow");
+		expect(init.redirect).toBe("manual");
 		expect(init.headers).toBeUndefined(); // never the bot token
 	});
 
@@ -1064,6 +1065,111 @@ describe("download", () => {
 			throw new DOMException("The operation timed out.", "TimeoutError");
 		};
 		expect((await rejection(env.client.download(URL_OK, 10))).message).toMatch(/timed out/);
+	});
+
+	it("follows validated redirects manually and blocks unsafe hosts, schemes, credentials, and redirect targets", async () => {
+		const redirected = "https://cdn.fluxerusercontent.com/final.png";
+		const calls: string[] = [];
+		const fetchOk: typeof fetch = async (input) => {
+			const url = String(input);
+			calls.push(url);
+			if (url === URL_OK) return new Response(null, { status: 302, headers: { location: redirected } });
+			return new Response(new Uint8Array([9, 8]), { headers: { "content-type": "image/png" } });
+		};
+		const env = setup({ fetch: fetchOk });
+		const got = await env.client.download(URL_OK, 10);
+		expect([...got.data]).toEqual([9, 8]);
+		expect(calls).toEqual([URL_OK, redirected]);
+
+		// Reject direct unsafe URLs without calling fetch.
+		const fetchNever = vi.fn();
+		const strict = setup({ fetch: fetchNever as unknown as typeof fetch });
+		for (const bad of [
+			"http://fluxerusercontent.com/a.png",
+			"https://user:pass@fluxerusercontent.com/a.png",
+			"https://127.0.0.1/a.png",
+			"https://localhost/a.png",
+			"https://evil.example/a.png",
+		]) {
+			expect((await rejection(strict.client.download(bad, 10))).code).toBe("INVALID_URL");
+		}
+		expect(fetchNever).not.toHaveBeenCalled();
+
+		// Reject redirects to unsafe targets.
+		for (const badLoc of ["http://127.0.0.1/secret", "https://evil.example/a.png", "http://169.254.169.254/latest"]) {
+			const redir = setup({
+				fetch: (async () =>
+					new Response(null, { status: 302, headers: { location: badLoc } })) as unknown as typeof fetch,
+			});
+			expect((await rejection(redir.client.download(URL_OK, 10))).code).toBe("INVALID_URL");
+		}
+
+		// Reject redirect loops past the hop limit.
+		const loop = setup({
+			fetch: (async () =>
+				new Response(null, { status: 302, headers: { location: URL_OK } })) as unknown as typeof fetch,
+		});
+		expect((await rejection(loop.client.download(URL_OK, 10))).code).toBe("INVALID_URL");
+	});
+
+	it("classifies private, loopback, link-local, CGNAT, and mapped IP addresses as non-public", () => {
+		for (const ip of [
+			"127.0.0.1",
+			"10.0.0.1",
+			"172.16.0.1",
+			"192.168.1.5",
+			"100.64.0.1",
+			"100.79.42.6",
+			"169.254.169.254",
+			"::1",
+			"fc00::1",
+			"fe80::1",
+			"::ffff:127.0.0.1",
+			"::ffff:7f00:1",
+		]) {
+			expect(isNonPublicIp(ip)).toBe(true);
+		}
+		expect(isNonPublicIp("1.1.1.1")).toBe(false);
+		expect(isNonPublicIp("2606:4700:4700::1111")).toBe(false);
+	});
+});
+
+describe("hardened REST pagination and message invalidation events", () => {
+	it("paginates recentMessages past 100 using before=", async () => {
+		const env = setup();
+		const page1 = Array.from({ length: 100 }, (_, i) => ({
+			...fixture("message-guild"),
+			id: String(200 + i),
+		}));
+		const page2 = Array.from({ length: 20 }, (_, i) => ({
+			...fixture("message-guild"),
+			id: String(180 + i),
+		}));
+		env.rest.handler = (call) => {
+			if (call.route === `/channels/${CHANNEL}/messages?limit=100`) return page1;
+			if (call.route === `/channels/${CHANNEL}/messages?limit=20&before=200`) return page2;
+			return defaultRest(call);
+		};
+		const got = await env.client.recentMessages(CHANNEL, 120);
+		expect(got).toHaveLength(120);
+		expect(got[0]?.id).toBe("180");
+		expect(got.at(-1)?.id).toBe("299");
+	});
+
+	it("emits messageUpdate and messageDelete for edits, single deletes, and bulk deletes", async () => {
+		const env = setup();
+		const updates: Array<{ id: string; channelId: string }> = [];
+		const deletes: Array<{ ids: string[]; channelId: string }> = [];
+		env.client.on("messageUpdate", (e) => updates.push(e));
+		env.client.on("messageDelete", (e) => deletes.push(e));
+		env.gw.dispatch("MESSAGE_UPDATE", { id: "10", channel_id: CHANNEL });
+		env.gw.dispatch("MESSAGE_DELETE", { id: "11", channel_id: CHANNEL });
+		env.gw.dispatch("MESSAGE_DELETE_BULK", { ids: ["12", "13"], channel_id: CHANNEL });
+		expect(updates).toEqual([{ id: "10", channelId: CHANNEL }]);
+		expect(deletes).toEqual([
+			{ ids: ["11"], channelId: CHANNEL },
+			{ ids: ["12", "13"], channelId: CHANNEL },
+		]);
 	});
 });
 
@@ -1119,7 +1225,9 @@ describe("connect", () => {
 			expect(IGNORED_EVENTS).not.toContain(kept);
 		}
 		expect(IGNORED_EVENTS).toContain("TYPING_START");
-		expect(IGNORED_EVENTS).toContain("MESSAGE_UPDATE");
+		expect(IGNORED_EVENTS).not.toContain("MESSAGE_UPDATE");
+		expect(IGNORED_EVENTS).not.toContain("MESSAGE_DELETE");
+		expect(IGNORED_EVENTS).not.toContain("MESSAGE_DELETE_BULK");
 	});
 
 	it("uses gateway_url instead of discovery when set", async () => {

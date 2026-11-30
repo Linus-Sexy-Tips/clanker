@@ -26,12 +26,20 @@ export interface ReplayEntry {
 	tokens: number;
 	/** Fluxer messages in the chain up to and including this answer (for context.max_messages). */
 	count?: number;
+	/** Fluxer message IDs whose content went into this entry (for edit/delete invalidation). */
+	sourceIds?: string[];
+	/** Non-sliding origin timestamp of the oldest replayed content in this entry. */
+	createdAt?: number;
+	/** Timestamp when the chain was built; if any sourceId was invalidated since then, set() skips caching. */
+	builtAt?: number;
 }
 
 interface Slot {
 	entry: ReplayEntry;
 	ids: string[];
+	sourceIds: string[];
 	bytes: number;
+	createdAt: number;
 	lastUsed: number;
 }
 
@@ -40,17 +48,26 @@ export interface ReplayOptions {
 	maxBytes: number;
 	clock: Clock;
 	maxEntries?: number;
+	/** Non-sliding lifetime cap; prevents repeated follow-ups from keeping old content alive forever. */
+	maxLifetimeMs?: number;
 }
+
+const MAX_INVALIDATION_LOG = 1000;
 
 export class ReplayCache {
 	private readonly byId = new Map<string, Slot>();
+	private readonly bySourceId = new Map<string, Set<Slot>>();
+	/** Recent edit/delete timestamps by Fluxer message ID, to reject entries built before an in-flight delete. */
+	private readonly invalidatedAt = new Map<string, number>();
 	/** Slots in least-recently-used order (Map keeps insertion order; we re-insert on use). */
 	private readonly lru = new Map<Slot, true>();
 	private totalBytes = 0;
 	private readonly maxEntries: number;
+	private readonly maxLifetimeMs: number;
 
 	constructor(private readonly opts: ReplayOptions) {
 		this.maxEntries = opts.maxEntries ?? 2000;
+		this.maxLifetimeMs = opts.maxLifetimeMs ?? opts.ttlMs * 4;
 	}
 
 	get size(): number {
@@ -68,6 +85,16 @@ export class ReplayCache {
 	set(botMessageIds: string[], entry: ReplayEntry): void {
 		if (!this.enabled || botMessageIds.length === 0) return;
 		this.sweep();
+		const now = this.opts.clock.now();
+		const sourceIds = [...new Set([...botMessageIds, ...(entry.sourceIds ?? [])])];
+		if (entry.builtAt !== undefined) {
+			for (const id of sourceIds) {
+				const inv = this.invalidatedAt.get(id);
+				if (inv !== undefined && inv >= entry.builtAt) return;
+			}
+		}
+		const createdAt = entry.createdAt ?? now;
+		if (now - createdAt > this.maxLifetimeMs) return;
 		// Counts the whole entry, even when its prefix shares objects with an older entry.
 		// That overestimates memory, which is the safe direction for a cap.
 		const bytes = approxBytes(entry.messages) + approxBytes(entry.history ?? entry.assistant);
@@ -76,8 +103,16 @@ export class ReplayCache {
 			const old = this.byId.get(id);
 			if (old) this.drop(old);
 		}
-		const slot: Slot = { entry, ids: [...botMessageIds], bytes, lastUsed: this.opts.clock.now() };
+		const slot: Slot = { entry, ids: [...botMessageIds], sourceIds, bytes, createdAt, lastUsed: now };
 		for (const id of slot.ids) this.byId.set(id, slot);
+		for (const id of slot.sourceIds) {
+			let set = this.bySourceId.get(id);
+			if (!set) {
+				set = new Set();
+				this.bySourceId.set(id, set);
+			}
+			set.add(slot);
+		}
 		this.lru.set(slot, true);
 		this.totalBytes += bytes;
 		while (this.totalBytes > this.opts.maxBytes || this.lru.size > this.maxEntries) {
@@ -92,7 +127,7 @@ export class ReplayCache {
 		const slot = this.byId.get(botMessageId);
 		if (!slot) return undefined;
 		const now = this.opts.clock.now();
-		if (now - slot.lastUsed > this.opts.ttlMs) {
+		if (now - slot.lastUsed > this.opts.ttlMs || now - slot.createdAt > this.maxLifetimeMs) {
 			this.drop(slot);
 			return undefined;
 		}
@@ -109,18 +144,45 @@ export class ReplayCache {
 		if (slot) this.drop(slot);
 	}
 
+	/** Drops every replay entry that includes any of the edited or deleted Fluxer message IDs. */
+	invalidate(messageIds: readonly string[]): void {
+		const now = this.opts.clock.now();
+		for (const id of messageIds) {
+			this.invalidatedAt.delete(id);
+			this.invalidatedAt.set(id, now);
+			while (this.invalidatedAt.size > MAX_INVALIDATION_LOG) {
+				const oldest = this.invalidatedAt.keys().next().value;
+				if (oldest === undefined) break;
+				this.invalidatedAt.delete(oldest);
+			}
+			const direct = this.byId.get(id);
+			if (direct) this.drop(direct);
+			const related = this.bySourceId.get(id);
+			if (related) {
+				for (const slot of [...related]) this.drop(slot);
+			}
+		}
+	}
+
 	/** Drops expired entries. */
 	sweep(): void {
 		const now = this.opts.clock.now();
-		for (const slot of this.lru.keys()) {
-			if (now - slot.lastUsed <= this.opts.ttlMs) break; // LRU order: the rest are newer
-			this.drop(slot);
+		for (const slot of [...this.lru.keys()]) {
+			if (now - slot.lastUsed > this.opts.ttlMs || now - slot.createdAt > this.maxLifetimeMs) {
+				this.drop(slot);
+			}
 		}
 	}
 
 	private drop(slot: Slot): void {
 		if (!this.lru.delete(slot)) return;
 		for (const id of slot.ids) if (this.byId.get(id) === slot) this.byId.delete(id);
+		for (const id of slot.sourceIds) {
+			const set = this.bySourceId.get(id);
+			if (!set) continue;
+			set.delete(slot);
+			if (set.size === 0) this.bySourceId.delete(id);
+		}
 		this.totalBytes -= slot.bytes;
 	}
 }

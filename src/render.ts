@@ -165,14 +165,50 @@ function transformProse(text: string, fn: (segment: string) => string): string {
 	return out.join("");
 }
 
+/**
+ * Applies `fn` to prose outside CommonMark inline backtick code spans in strictly O(n) time,
+ * avoiding quadratic backtracking on long unmatched backtick runs.
+ */
 function transformInlineProse(segment: string, fn: (prose: string) => string): string {
+	if (!segment.includes("`")) return fn(segment);
+	const runs: Array<{ start: number; end: number; len: number }> = [];
+	const byLen = new Map<number, number[]>();
+	for (let i = 0; i < segment.length; ) {
+		if (segment.charCodeAt(i) !== BACKTICK) {
+			i++;
+			continue;
+		}
+		const start = i;
+		while (i < segment.length && segment.charCodeAt(i) === BACKTICK) i++;
+		const len = i - start;
+		const idx = runs.length;
+		runs.push({ start, end: i, len });
+		let list = byLen.get(len);
+		if (!list) {
+			list = [];
+			byLen.set(len, list);
+		}
+		list.push(idx);
+	}
+	const cursors = new Map<number, number>();
 	const out: string[] = [];
 	let pos = 0;
-	for (const match of segment.matchAll(/(`+)(?:(?!\1)[\s\S])*?\1/g)) {
-		const start = match.index;
-		if (start > pos) out.push(fn(segment.slice(pos, start)));
-		out.push(match[0]);
-		pos = start + match[0].length;
+	for (let i = 0; i < runs.length; i++) {
+		const open = runs[i];
+		if (!open) continue;
+		const list = byLen.get(open.len);
+		if (!list) continue;
+		let c = cursors.get(open.len) ?? 0;
+		while (c < list.length && (list[c] ?? -1) <= i) c++;
+		cursors.set(open.len, c);
+		const closeIdx = list[c];
+		if (closeIdx === undefined) continue;
+		const close = runs[closeIdx];
+		if (!close) continue;
+		if (open.start > pos) out.push(fn(segment.slice(pos, open.start)));
+		out.push(segment.slice(open.start, close.end));
+		pos = close.end;
+		i = closeIdx;
 	}
 	if (pos < segment.length) out.push(fn(segment.slice(pos)));
 	return out.join("");

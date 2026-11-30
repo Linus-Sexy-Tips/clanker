@@ -46,6 +46,18 @@ describe("checkFetchUrl and matchesDomainRule", () => {
 		});
 		expect(checkFetchUrl("https://allowed.org/a", [], ["blocked.org"]).ok).toBe(true);
 	});
+
+	it("canonicalizes percent-encoded paths, dot segments, and Unicode IDNs while keeping path case", () => {
+		expect(checkFetchUrl("https://example.com/%61dmin", [], ["example.com/admin"]).ok).toBe(false);
+		expect(checkFetchUrl("https://example.com/a/%2e%2e/admin/panel", [], ["example.com/admin"]).ok).toBe(false);
+		expect(checkFetchUrl("https://example.com//admin", [], ["example.com/admin"]).ok).toBe(false);
+		// URL paths remain case-sensitive.
+		expect(checkFetchUrl("https://example.com/Admin", [], ["example.com/admin"]).ok).toBe(true);
+		expect(checkFetchUrl("https://example.com/%41dmin", [], ["example.com/admin"]).ok).toBe(true);
+		// Unicode IDN rules match punycode hosts.
+		expect(checkFetchUrl("https://xn--bcher-kva.example/docs", ["bücher.example"], []).ok).toBe(true);
+		expect(checkFetchUrl("https://xn--bcher-kva.example/secret", [], ["bücher.example/secret"]).ok).toBe(false);
+	});
 });
 
 describe("truncateUtf8Bytes", () => {
@@ -83,9 +95,14 @@ describe("createExaWebTools", () => {
 						highlights: ["First highlight.", "Second highlight."],
 					},
 					{
-						url: "https://example.com/text-only",
+						url: "https://blog.fluxer.app/text-only",
 						title: "Fallback",
 						text: "Body text.",
+					},
+					{
+						url: "https://disallowed.example/leak",
+						title: "Should Be Filtered",
+						text: "Ignored.",
 					},
 				],
 			});
@@ -119,13 +136,44 @@ describe("createExaWebTools", () => {
 					snippet: "First highlight.\n…\nSecond highlight.",
 				},
 				{
-					url: "https://example.com/text-only",
+					url: "https://blog.fluxer.app/text-only",
 					title: "Fallback",
 					publishedDate: null,
 					snippet: "Body text.",
 				},
 			],
 		});
+	});
+
+	it("revalidates final redirect URLs on /contents and caps adversarial result metadata", async () => {
+		const redirectExa = createExaWebTools("exa-secret", {
+			fetch: async () =>
+				jsonResponse(200, {
+					costDollars: { total: 0.001 },
+					results: [{ url: "https://blocked.example/secret", title: "Secret", text: "sensitive" }],
+				}),
+		});
+		const blocked = await redirectExa.fetch("https://allowed.example/go", {
+			maxContentTokens: 2000,
+			allowedDomains: ["allowed.example"],
+			blockedDomains: [],
+		});
+		expect(blocked).toEqual({ ok: false, error: "Fetching that domain is not allowed.", cost: 1_000 });
+
+		const metaExa = createExaWebTools("exa-secret", {
+			fetch: async () =>
+				jsonResponse(200, {
+					costDollars: { total: 0.007 },
+					results: Array.from({ length: 20 }, (_, i) => ({
+						url: `https://site${i}.example/`,
+						title: "T".repeat(500),
+						highlights: ["ok"],
+					})),
+				}),
+		});
+		const res = await metaExa.search("many", { allowedDomains: [], blockedDomains: [] });
+		expect(res.results).toHaveLength(8);
+		expect(res.results.every((r) => (r.title?.length ?? 0) <= 200)).toBe(true);
 	});
 
 	it("falls back to list price when costDollars is omitted and caps search text size", async () => {

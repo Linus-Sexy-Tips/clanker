@@ -65,6 +65,8 @@ const DEADLINE_BASE_MS = 60_000;
 const DEADLINE_PER_TOKEN_MS = 20;
 /** Per allowed web search or fetch. */
 const DEADLINE_PER_TOOL_USE_MS = 10_000;
+/** Cap on a multi-call turn deadline when 2x one call would otherwise exceed 30 minutes. */
+const MAX_TURN_DEADLINE_MS = 30 * 60_000;
 
 /** Overall time limit of one API call, scaled to how long a full-length answer can take. */
 export function callDeadlineMs(config: Config): number {
@@ -74,6 +76,12 @@ export function callDeadlineMs(config: Config): number {
 		MIN_DEADLINE_MS,
 		DEADLINE_BASE_MS + config.model.max_tokens * DEADLINE_PER_TOKEN_MS + toolUses * DEADLINE_PER_TOOL_USE_MS,
 	);
+}
+
+/** Overall time limit of an entire turn across all model continuations and web tool calls. */
+export function turnDeadlineMs(config: Config): number {
+	const oneCall = callDeadlineMs(config);
+	return Math.max(oneCall, Math.min(oneCall * 2, MAX_TURN_DEADLINE_MS));
 }
 
 // ---------------------------------------------------------------- errors
@@ -282,7 +290,8 @@ function exaWebSearchTool(): Anthropic.Messages.Tool {
 function exaWebFetchTool(): Anthropic.Messages.Tool {
 	return {
 		name: "web_fetch",
-		description: "Fetch and read the text content of a web page by URL.",
+		description:
+			"Fetch and read the text content of a web page by URL. Only URLs shared in the conversation or returned by web_search can be fetched.",
 		input_schema: {
 			type: "object",
 			properties: {
@@ -421,6 +430,11 @@ export interface RunHooks {
 	onCallEnd(usage: Usage | null, model: string, meta?: CallCostMeta): void;
 	/** Called when an Exa web search or fetch fails at the API level (for owner auth/billing alerts). */
 	onWebToolError?(err: ExaError): void;
+	/**
+	 * Re-checks whether actual spend plus any unrecorded `pendingCost` is still under the daily and
+	 * monthly caps before starting a continuation call, retry, or Exa web tool request.
+	 */
+	canSpend?(pendingCost?: Micros): boolean;
 }
 
 export interface RunOptions {
@@ -441,6 +455,8 @@ export interface RunnerOptions {
 	maxContinuations?: number;
 	/** Overall time limit of one API call, from request to final event. Default: callDeadlineMs(tier config). */
 	deadlineMs?: number;
+	/** Overall time limit of a whole turn across continuations and web tools. Default: turnDeadlineMs(tier config). */
+	turnDeadlineMs?: number;
 	/** Wait before retrying a call that failed mid-stream. Default 1 s. */
 	retryDelayMs?: number;
 	clock?: Clock;
@@ -780,6 +796,91 @@ function notifyCallEnd(hooks: RunHooks, usage: Usage | null, model: string, meta
 	else hooks.onCallEnd(usage, model);
 }
 
+/** Canonical http(s) URL without fragment, used to verify web_fetch provenance. */
+export function canonicalFetchUrl(raw: string): string | null {
+	let parsed: URL;
+	try {
+		parsed = new URL(raw.trim());
+	} catch {
+		return null;
+	}
+	if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) return null;
+	parsed.hash = "";
+	return parsed.href;
+}
+
+const URL_IN_TEXT = /https?:\/\/[^\s<>[\]"']+/gi;
+const SEARCH_HEADER_URL = /^\[\d+\] .* — (https?:\/\/\S+?)(?: \(\d{4}-\d{2}-\d{2}\))?$/gm;
+
+/** Extracts http(s) URLs from human chat text, trimming trailing sentence punctuation and unmatched parens. */
+export function extractUrlsFromText(text: string): string[] {
+	const out: string[] = [];
+	for (const match of text.matchAll(URL_IN_TEXT)) {
+		let candidate = match[0];
+		while (candidate.length > 0) {
+			const last = candidate.at(-1);
+			if (last && ".,;:!?".includes(last)) {
+				candidate = candidate.slice(0, -1);
+				continue;
+			}
+			if (last === ")") {
+				const opens = (candidate.match(/\(/g) ?? []).length;
+				const closes = (candidate.match(/\)/g) ?? []).length;
+				if (closes > opens) {
+					candidate = candidate.slice(0, -1);
+					continue;
+				}
+			}
+			break;
+		}
+		const canonical = canonicalFetchUrl(candidate);
+		if (canonical) out.push(canonical);
+	}
+	return out;
+}
+
+/**
+ * Collects URLs the model is allowed to pass to Exa `web_fetch`: exact URLs from human chat messages
+ * and earlier `web_search` result headers (never from `web_fetch` tool results or search snippets).
+ */
+export function collectAllowedFetchUrls(messages: readonly MessageParam[]): Set<string> {
+	const allowed = new Set<string>();
+	const searchToolUseIds = new Set<string>();
+	for (const msg of messages) {
+		if (msg.role === "assistant" && typeof msg.content !== "string") {
+			for (const block of msg.content) {
+				if (block.type === "tool_use" && block.name === "web_search") {
+					searchToolUseIds.add(block.id);
+				} else if (block.type === "web_search_tool_result" && Array.isArray(block.content)) {
+					for (const item of block.content) {
+						if (item.type === "web_search_result") {
+							const canonical = canonicalFetchUrl(item.url);
+							if (canonical) allowed.add(canonical);
+						}
+					}
+				}
+			}
+		} else if (msg.role === "user") {
+			if (typeof msg.content === "string") {
+				for (const url of extractUrlsFromText(msg.content)) allowed.add(url);
+				continue;
+			}
+			for (const block of msg.content) {
+				if (block.type === "text") {
+					for (const url of extractUrlsFromText(block.text)) allowed.add(url);
+				} else if (block.type === "tool_result" && searchToolUseIds.has(block.tool_use_id)) {
+					const text = typeof block.content === "string" ? block.content : "";
+					for (const match of text.matchAll(SEARCH_HEADER_URL)) {
+						const canonical = match[1] ? canonicalFetchUrl(match[1]) : null;
+						if (canonical) allowed.add(canonical);
+					}
+				}
+			}
+		}
+	}
+	return allowed;
+}
+
 /** Streams one answer from the model provider, handling continuations and client web tools. */
 export class ClaudeRunner {
 	private readonly loaded: LoadedConfig;
@@ -791,6 +892,7 @@ export class ClaudeRunner {
 	private readonly maxContinuations: number;
 	/** Set in the options (tests); otherwise per tier. */
 	private readonly fixedDeadlineMs: number | null;
+	private readonly fixedTurnDeadlineMs: number | null;
 	private readonly retryDelayMs: number;
 
 	constructor(opts: RunnerOptions) {
@@ -802,6 +904,7 @@ export class ClaudeRunner {
 		this.clock = opts.clock ?? systemClock;
 		this.maxContinuations = opts.maxContinuations ?? DEFAULT_MAX_CONTINUATIONS;
 		this.fixedDeadlineMs = opts.deadlineMs ?? null;
+		this.fixedTurnDeadlineMs = opts.turnDeadlineMs ?? null;
 		this.retryDelayMs = opts.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 	}
 
@@ -826,15 +929,21 @@ export class ClaudeRunner {
 		const pieces: ContentBlock[][] = [];
 		const turnMessages: MessageParam[] = [];
 		const webSources = new WebSourceRegistry();
+		const allowedFetchUrls = exaMode ? collectAllowedFetchUrls(messages) : new Set<string>();
 		const maxWebRounds =
 			(tier.config.tools.web_search.enabled ? tier.config.tools.web_search.max_uses : 0) +
 			(tier.config.tools.web_fetch.enabled ? tier.config.tools.web_fetch.max_uses : 0);
 		const webState = { searchesUsed: 0, fetchesUsed: 0 };
+		const turnLimitMs =
+			this.fixedTurnDeadlineMs ??
+			(this.fixedDeadlineMs !== null ? this.fixedDeadlineMs * 2 : turnDeadlineMs(tier.config));
+		const turnDeadlineAt = this.clock.now() + turnLimitMs;
 		let conversation = messages;
 		let container: string | null = null;
 		let replayable = true;
 		let hasToolResults = false;
 		let nonWebContinuations = 0;
+		let lastUsage: Usage | null = null;
 
 		const decorate = (r: TurnResult): TurnResult => ({
 			...r,
@@ -845,8 +954,21 @@ export class ClaudeRunner {
 
 		try {
 			for (let round = 0; ; round++) {
-				const completed = await this.call(tier, conversation, container, progress, hooks, opts.sessionId);
+				if (round > 0 && hooks.canSpend && !hooks.canSpend()) {
+					replayable = false;
+					return decorate({ stop: "spend_limit", content: pieces.flat(), pieces, refusalCategory: null, lastUsage });
+				}
+				const completed = await this.call(
+					tier,
+					conversation,
+					container,
+					progress,
+					hooks,
+					turnDeadlineAt,
+					opts.sessionId,
+				);
 				const { message } = completed;
+				lastUsage = message.usage;
 				pieces.push(message.content);
 				const stop = message.stop_reason;
 
@@ -871,6 +993,7 @@ export class ClaudeRunner {
 						let toolResults: ContentBlockParam[] = [];
 						let ranWebTool = false;
 						let hitWebLimit = false;
+						let hitSpendLimit = false;
 						let hadStray = false;
 						try {
 							const exec = await this.runExaTools(
@@ -879,19 +1002,26 @@ export class ClaudeRunner {
 								this.webTools,
 								webState,
 								webSources,
+								allowedFetchUrls,
 								webCall,
 								progress,
 								hooks,
+								turnDeadlineAt,
 							);
 							toolResults = exec.results;
 							ranWebTool = exec.ranWebTool;
 							hitWebLimit = exec.hitWebLimit;
+							hitSpendLimit = exec.hitSpendLimit;
 							hadStray = exec.hadStray;
 						} finally {
 							progress.setToolStatus(null);
 							const fullMeta = mergeCallMeta(completed.meta, webCall);
 							notifyCallEnd(hooks, message.usage, message.model, fullMeta);
 							this.logCall(tier.config.model.provider, message, completed.durationMs, fullMeta);
+						}
+						if (hitSpendLimit) {
+							replayable = false;
+							return decorate(turnResult("spend_limit", pieces, message.usage));
 						}
 						if (hadStray) {
 							replayable = false;
@@ -950,13 +1080,22 @@ export class ClaudeRunner {
 		webTools: WebTools,
 		state: { searchesUsed: number; fetchesUsed: number },
 		registry: WebSourceRegistry,
+		allowedFetchUrls: Set<string>,
 		callTotals: { webSearches: number; webFetches: number; webCost: Micros },
 		progress: ProgressTracker,
 		hooks: RunHooks,
-	): Promise<{ results: ContentBlockParam[]; ranWebTool: boolean; hitWebLimit: boolean; hadStray: boolean }> {
+		turnDeadlineAt: number,
+	): Promise<{
+		results: ContentBlockParam[];
+		ranWebTool: boolean;
+		hitWebLimit: boolean;
+		hitSpendLimit: boolean;
+		hadStray: boolean;
+	}> {
 		const results: ContentBlockParam[] = [];
 		let ranWebTool = false;
 		let hitWebLimit = false;
+		let hitSpendLimit = false;
 		let hadStray = false;
 		const { web_search: searchCfg, web_fetch: fetchCfg } = config.tools;
 
@@ -982,6 +1121,14 @@ export class ClaudeRunner {
 					});
 					continue;
 				}
+				if (hooks.canSpend && !hooks.canSpend(callTotals.webCost)) {
+					hitSpendLimit = true;
+					break;
+				}
+				const remainingMs = turnDeadlineAt - this.clock.now();
+				if (remainingMs <= 0) {
+					throw new ClaudeError("the turn timed out", "timeout", null, { provider: config.model.provider });
+				}
 				state.searchesUsed++;
 				ranWebTool = true;
 				progress.setToolStatus({ tool: "web_search", query });
@@ -990,6 +1137,7 @@ export class ClaudeRunner {
 						allowedDomains: searchCfg.allowed_domains,
 						blockedDomains: searchCfg.blocked_domains,
 						country: searchCfg.user_location?.country,
+						signal: AbortSignal.timeout(remainingMs),
 					});
 					callTotals.webSearches++;
 					callTotals.webCost += res.cost;
@@ -997,6 +1145,8 @@ export class ClaudeRunner {
 						results.push({ type: "tool_result", tool_use_id: block.id, content: "No search results found." });
 					} else {
 						const formatted = res.results.map((item) => {
+							const canonical = canonicalFetchUrl(item.url);
+							if (canonical) allowedFetchUrls.add(canonical);
 							const id = registry.register(item.url, item.title, "search");
 							const header = `[${id}] ${item.title ?? item.url} — ${item.url}${item.publishedDate ? ` (${item.publishedDate})` : ""}`;
 							return item.snippet ? `${header}\n${item.snippet}` : header;
@@ -1038,6 +1188,25 @@ export class ClaudeRunner {
 					});
 					continue;
 				}
+				const canonical = canonicalFetchUrl(url);
+				if (!canonical || !allowedFetchUrls.has(canonical)) {
+					results.push({
+						type: "tool_result",
+						tool_use_id: block.id,
+						is_error: true,
+						content:
+							"web_fetch can only fetch URLs that appeared in the conversation or in web_search results. Use web_search first or answer with what you have.",
+					});
+					continue;
+				}
+				if (hooks.canSpend && !hooks.canSpend(callTotals.webCost)) {
+					hitSpendLimit = true;
+					break;
+				}
+				const remainingMs = turnDeadlineAt - this.clock.now();
+				if (remainingMs <= 0) {
+					throw new ClaudeError("the turn timed out", "timeout", null, { provider: config.model.provider });
+				}
 				state.fetchesUsed++;
 				ranWebTool = true;
 				progress.setToolStatus({ tool: "web_fetch", url });
@@ -1046,6 +1215,7 @@ export class ClaudeRunner {
 						maxContentTokens: fetchCfg.max_content_tokens,
 						allowedDomains: fetchCfg.allowed_domains,
 						blockedDomains: fetchCfg.blocked_domains,
+						signal: AbortSignal.timeout(remainingMs),
 					});
 					callTotals.webCost += res.cost;
 					if (!res.ok) {
@@ -1077,7 +1247,7 @@ export class ClaudeRunner {
 			}
 		}
 
-		return { results, ranWebTool, hitWebLimit, hadStray };
+		return { results, ranWebTool, hitWebLimit, hitSpendLimit, hadStray };
 	}
 
 	private result(
@@ -1124,16 +1294,22 @@ export class ClaudeRunner {
 		container: string | null,
 		progress: ProgressTracker,
 		hooks: RunHooks,
+		turnDeadlineAt: number,
 		sessionId?: string,
 	): Promise<CompletedCall> {
 		const provider = tier.config.model.provider;
 		const transport = this.transportFor(provider);
 		const base = buildParams(tier, messages);
-		const deadlineMs = this.fixedDeadlineMs ?? callDeadlineMs(tier.config);
+		const perCallDeadlineMs = this.fixedDeadlineMs ?? callDeadlineMs(tier.config);
 		const params: MessageCreateParams = container ? { ...base, container } : base;
 		const reqOpts: StreamRequestOptions | undefined =
 			provider === "opencode-go" && sessionId ? { headers: { "x-opencode-session": sessionId } } : undefined;
 		for (let attempt = 1; ; attempt++) {
+			const remainingMs = turnDeadlineAt - this.clock.now();
+			if (remainingMs <= 0) {
+				throw new ClaudeError("the turn timed out", "timeout", null, { provider });
+			}
+			const deadlineMs = Math.min(perCallDeadlineMs, remainingMs);
 			const started = this.clock.now();
 			progress.startCall();
 			const outcome = await this.attempt(transport, provider, params, reqOpts, progress, deadlineMs);
@@ -1147,17 +1323,26 @@ export class ClaudeRunner {
 
 			notifyCallEnd(hooks, call.usage, call.model, call.callMeta());
 			const { error } = outcome;
-			const retry = attempt === 1 && !call.contentStarted && isRetryable(error);
+			const canContinueSpend = !hooks.canSpend || hooks.canSpend();
+			const hasTimeForRetry = turnDeadlineAt - this.clock.now() > this.retryDelayMs;
+			const retry = attempt === 1 && !call.contentStarted && isRetryable(error) && canContinueSpend && hasTimeForRetry;
+			// Provider error text can echo prompt snippets: keep raw messages at debug only.
 			this.log.warn("claude call failed", {
 				provider,
 				model: call.model,
 				kind: error.kind,
 				status: error.status,
 				requestId: error.requestId,
-				error: error.message,
 				contentStarted: call.contentStarted,
 				retry,
 				durationMs,
+			});
+			this.log.debug("claude call failure detail", {
+				provider,
+				kind: error.kind,
+				status: error.status,
+				requestId: error.requestId,
+				error: error.message,
 			});
 			if (!retry) throw error;
 			await new Promise((resolve) => setTimeout(resolve, this.retryDelayMs));
