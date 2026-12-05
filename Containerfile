@@ -17,7 +17,7 @@
 # ---------------------------------------------------------------- build
 # Runs on the build machine's own architecture. The output is plain JavaScript with no
 # native modules, so the arm64 image needs no emulation.
-FROM --platform=$BUILDPLATFORM docker.io/library/node:26.13.0-trixie-slim@sha256:e4db4c914bf8ad241bd24804fc25d272d89bad97e68cdc8a1414862790a02c39 AS build
+FROM --platform=$BUILDPLATFORM docker.io/library/node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS build
 
 WORKDIR /src
 COPY package.json package-lock.json .npmrc ./
@@ -33,7 +33,7 @@ RUN npm run build \
 
 # ---------------------------------------------------------------- runtime
 # Distroless Node.js: no shell, no package manager. ENTRYPOINT is /nodejs/bin/node.
-FROM gcr.io/distroless/nodejs26-debian13:nonroot@sha256:9b945e92c1b5463a4b75f11e8417515e4bea7355f6adfd79ec220fbbe905dda8
+FROM gcr.io/distroless/nodejs26-debian13:nonroot@sha256:077050cf9333a4f9e51239fa2d51edb4cb1d31047eb23bfc428a2b33218ddb98
 
 LABEL org.opencontainers.image.title="Clanker" \
 	org.opencontainers.image.description="Self-hosted Fluxer bot for Anthropic and OpenCode Go models" \
