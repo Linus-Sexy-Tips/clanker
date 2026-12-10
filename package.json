@@ -24,9 +24,9 @@
 	},
 	"dependencies": {
 		"@anthropic-ai/sdk": "1.18.0",
-		"@fluxerjs/rest": "3.4.0",
-		"@fluxerjs/types": "3.4.0",
-		"@fluxerjs/ws": "3.4.0",
+		"@fluxerjs/rest": "3.5.0",
+		"@fluxerjs/types": "3.5.0",
+		"@fluxerjs/ws": "3.5.0",
 		"smol-toml": "1.9.1",
 		"ws": "8.23.2",
 		"zod": "4.6.7"
