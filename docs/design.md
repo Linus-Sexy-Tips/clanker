@@ -1,6 +1,6 @@
 # Clanker design
 
-Clanker is a self-hosted Fluxer bot that answers approved users with models from Anthropic or OpenCode Go, and can search the web and read links through Anthropic or Exa. It is built for small communities where the operator controls who may use it, where, and at what cost, much like [baibot](https://github.com/etkecc/baibot) for Matrix.
+Clanker is a self-hosted Fluxer bot that answers approved users with models from Anthropic, OpenCode Go, or Neuralwatt, and can search the web and read links through Anthropic or Exa. It is built for small communities where the operator controls who may use it, where, and at what cost, much like [baibot](https://github.com/etkecc/baibot) for Matrix.
 
 ## Goals
 
@@ -70,7 +70,7 @@ The owner gets a DM:
 
 - at 80% of the monthly cap, and again when spend reaches it (each once a month)
 - on leaving an unlisted community, quoting its name as plain text (at most 3 an hour)
-- when Anthropic, OpenCode Go, or Exa rejects an API key or refuses a request over a spend, allowance, or credit limit (once per provider and kind per day)
+- when Anthropic, OpenCode Go, Neuralwatt, or Exa rejects an API key or refuses a request over a spend, allowance, or credit limit (once per provider and kind per day)
 - when the ledger can't be written (once until a write works again)
 - when a call has neither provider cost metadata nor fallback prices (once per model per day)
 - after 3 failed answers in a row
@@ -116,26 +116,27 @@ Token counts are local estimates that err high: UTF-8 bytes divided by 2 for tex
 
 ## Calling the model
 
-Clanker talks to both supported model providers over the Anthropic Messages streaming API using `@anthropic-ai/sdk`:
+Clanker supports three model providers:
 
-- `model.provider = "anthropic"` (default): calls `https://api.anthropic.com` with `ANTHROPIC_API_KEY`. The base URL is fixed so `ANTHROPIC_BASE_URL` can't redirect it. Default model is `claude-haiku-5-5`, with built-in prices for Haiku, Sonnet, and Opus 5.5.
-- `model.provider = "opencode-go"`: calls `https://opencode.ai/inference/go/anthropic` with `Authorization: Bearer $OPENCODE_API_KEY`. OpenCode Console serves all OpenCode Go text models through this endpoint and translates requests for non-Anthropic model families. Each request sends `User-Agent: clanker/<version>` and an opaque per-conversation `x-opencode-session` header derived from a SHA-256 hash of the chain's root message ID.
+- `model.provider = "anthropic"` (default): calls `https://api.anthropic.com` over the Anthropic Messages streaming API (`@anthropic-ai/sdk`) with `ANTHROPIC_API_KEY`. The base URL is fixed so `ANTHROPIC_BASE_URL` can't redirect it. Default model is `claude-haiku-5-5`, with built-in prices for Haiku, Sonnet, and Opus 5.5.
+- `model.provider = "opencode-go"`: calls `https://opencode.ai/inference/go/anthropic` over the Anthropic Messages streaming API (`@anthropic-ai/sdk`) with `Authorization: Bearer $OPENCODE_API_KEY`. OpenCode Console serves all OpenCode Go text models through this endpoint and translates requests for non-Anthropic model families. Each request sends `User-Agent: clanker/<version>` and an opaque per-conversation `x-opencode-session` header derived from a SHA-256 hash of the chain's root message ID.
+- `model.provider = "neuralwatt"`: calls `https://api.neuralwatt.com/v1/chat/completions` over Node's built-in `fetch` with `Authorization: Bearer $NEURALWATT_API_KEY`, `stream_options.include_usage = true`, `User-Agent: clanker/<version>`, and an opaque per-conversation `X-NW-Conversation-ID` header derived from the chain's root message ID. Using stateless `/v1/chat/completions` (instead of `/v1/messages`) gives exact energy-billed costs in `: cost` SSE comments, prompt-cache token counts, and zero-data-retention handling with no extra dependencies.
 
-Both providers send adaptive thinking (`display: "omitted"`), configurable `effort` (default `medium`), and `max_tokens` (default 8,000, including thinking). API version `2026-10-21` (SDK 1.x) rejects sampling parameters and citations in user turns, so cited text travels only in assistant turns.
+Anthropic and OpenCode Go send adaptive thinking (`display: "omitted"`), configurable `effort` (default `medium`), and `max_tokens` (default 8,000, including thinking). Neuralwatt sends `reasoning_effort` and `max_tokens`, and preserves `reasoning_content` across tool-call turns. API version `2026-10-21` (SDK 1.x) rejects sampling parameters and citations in user turns, so cited text travels only in assistant turns.
 
 ### Web search and fetch
 
 `tools.provider` selects how `web_search` and `web_fetch` run:
 
 - `tools.provider = "anthropic"` (default): uses Anthropic's server-side `web_search_20260318` (3 uses, US$0.01 each) and `web_fetch_20260318` (3 uses, 10,000 tokens a page, citations on), both with `allowed_callers: ["direct"]`. This works only when every active tier uses `model.provider = "anthropic"`.
-- `tools.provider = "exa"`: defines `web_search` and `web_fetch` as client tools and runs them against `https://api.exa.ai` using `EXA_API_KEY`. This works with both Anthropic and OpenCode Go models.
+- `tools.provider = "exa"`: defines `web_search` and `web_fetch` as client tools and runs them against `https://api.exa.ai` using `EXA_API_KEY`. This works with Anthropic, OpenCode Go, and Neuralwatt models.
   - `web_search` calls `POST /search` (`type: "auto"`, up to 8 results, 1,000-character `highlights` per result) and passes `allowed_domains`, `blocked_domains`, and `user_location.country`. Returned URLs are filtered locally against the same domain rules, metadata is capped, and total result size stays inside `SEARCH_RESULT_TOKENS`.
   - `web_fetch` restricts fetches to exact URLs that appeared in the conversation or in `web_search` results, validates the URL (http/https only, no embedded credentials, canonicalized paths and IDN rules) against `allowed_domains` and `blocked_domains` before calling `POST /contents` with `maxAgeHours: 24` and a character limit matching `max_content_tokens`, and revalidates the final redirect URL returned by Exa.
   - Clanker enforces `max_uses` per turn for each tool, shows the same live status lines in Fluxer (`🔎 searching:` / `📄 reading:`), and numbers results like `[1]` so the model cites them inline.
 
 ### Pro tier
 
-`[pro]` (off by default) gives listed users and roles, plus those added with `pro add`, a second tier. By default it uses `claude-sonnet-5-5` (or inherits `model.provider` when `pro.provider` isn't set, requiring an explicit `pro.model` for `opencode-go`) at effort `high`, `max_tokens` 16,000, 10 searches, 5 fetches, a 100,000-token reply chain in a 200,000-token request, and US$10 a day. Domains, page size, images, and the monthly cap are shared across tiers.
+`[pro]` (off by default) gives listed users and roles, plus those added with `pro add`, a second tier. By default it uses `claude-sonnet-5-5` (or inherits `model.provider` when `pro.provider` isn't set, requiring an explicit `pro.model` for `opencode-go` and `neuralwatt`) at effort `high`, `max_tokens` 16,000, 10 searches, 5 fetches, a 100,000-token reply chain in a 200,000-token request, and US$10 a day. Domains, page size, images, and the monthly cap are shared across tiers.
 
 The person who pays for a request picks its tier, so in one thread a pro user's turns use the pro tier and everyone else's use the standard tier. Each tier has its own system prompt (web budgets differ), prompt cache, and replay fingerprint, so a turn from the other tier rebuilds from text. Pro access still requires normal access.
 
@@ -183,7 +184,7 @@ Prompt caches reuse an opening only when it is byte-identical (`tools` → `syst
    - A 5-minute breakpoint on the last stored user turn (or last `tool_result` user turn) keeps the 20-block lookback from missing it.
    - Entries live `cache.replay_ttl_seconds` (300) after last use, within a non-sliding maximum lifetime of 4× that TTL, 2,000 entries, and `cache.replay_max_mb` (64). `MESSAGE_UPDATE`, `MESSAGE_DELETE`, and `MESSAGE_DELETE_BULK` invalidate every replay entry containing an affected Fluxer message ID.
 
-Haiku 5.5 cache reads cost 0.1× input, 5-minute writes 1.25×, and 1-hour writes 2×. On OpenCode Go, the per-conversation `x-opencode-session` header routes follow-ups to the same backend cache.
+Haiku 5.5 cache reads cost 0.1× input, 5-minute writes 1.25×, and 1-hour writes 2×. On OpenCode Go and Neuralwatt, the per-conversation session header (`x-opencode-session` or `X-NW-Conversation-ID`) routes follow-ups to the same backend cache.
 
 ## Replying in Fluxer
 
@@ -218,6 +219,8 @@ Long-context rates apply when prompt tokens exceed the threshold. The streamed T
 
 For OpenCode Go, cost comes from `message_delta.usage` (`opencode.allowance + cost`), which includes both Go plan allowance burn and any Extra Usage balance charge. Token and cache counts come from `opencode.tokens` when present.
 
+For Neuralwatt, cost comes from each streaming response's `: cost` SSE comment (`request_cost_usd`), which reflects the account's actual energy-billed (or token-billed) charge. Consumed energy from `: energy` is recorded in the info log, and token and cache counts come from `usage.prompt_tokens_details` (`cached_tokens` and `created_cache_tokens`).
+
 For Exa, cost comes from each `/search` or `/contents` response's `costDollars.total` (falling back to list rates of US$0.007 per search and US$0.001 per fetched page if omitted), and is added to the calling turn's ledger row.
 
 ### Caps
@@ -230,7 +233,7 @@ Days start at midnight in `timezone`, and months start on the 1st. A request sta
 
 ### Typical costs
 
-With the Anthropic Haiku 5.5 defaults, a short answer costs about a tenth of a cent, each search adds a cent, and a long answer with several searches and pages costs US$0.05 to US$0.15. With OpenCode Go and Exa, costs depend on the chosen Go model's allowance multiplier plus about US$0.007 per Exa search and US$0.001 per Exa fetch.
+With the Anthropic Haiku 5.5 defaults, a short answer costs about a tenth of a cent, each search adds a cent, and a long answer with several searches and pages costs US$0.05 to US$0.15. With OpenCode Go or Neuralwatt and Exa, model costs follow the chosen provider's billing (Go allowance or Neuralwatt energy pricing) plus about US$0.007 per Exa search and US$0.001 per Exa fetch.
 
 ### PDFs
 
@@ -256,7 +259,7 @@ Later blocks get only a `⏳` reaction. With `limits.notice = "dm"`, community n
 ## Privacy and data
 
 - Only channel permissions limit what the bot receives. Messages that don't trigger it are dropped at the first failed check and never logged or stored.
-- Sent to the configured model provider (Anthropic or OpenCode Go): the system prompt, the reply chain (names, timestamps, text, and images), and the context line. See Anthropic's [Commercial Terms](https://www.anthropic.com/legal/commercial-terms) and [data retention policy](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data), or OpenCode Go's [privacy table](https://opencode.ai/docs/console/go/#privacy).
+- Sent to the configured model provider (Anthropic, OpenCode Go, or Neuralwatt): the system prompt, the reply chain (names, timestamps, text, and images), and the context line. See Anthropic's [Commercial Terms](https://www.anthropic.com/legal/commercial-terms) and [data retention policy](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data), OpenCode Go's [privacy table](https://opencode.ai/docs/console/go/#privacy), or Neuralwatt's [API documentation](https://docs.neuralwatt.com).
 - Sent to Exa (when `tools.provider = "exa"`): search queries, optional country code, and URLs fetched. Websites see Anthropic's or Exa's servers, not the host.
 - On disk: the spending ledger and flags for notices and alerts already sent, kept until deleted. In memory: exact turns and role IDs, 5 minutes each.
 - Logs carry IDs, costs, and token counts. Message text appears only with `log.level = "debug"`, which warns at startup.
@@ -267,8 +270,8 @@ Later blocks get only a `⏳` reaction. With `limits.notice = "dm"`, community n
 One TOML file at `/config/clanker.toml` (or the path in `CLANKER_CONFIG`), documented in [clanker.example.toml](../clanker.example.toml).
 
 - Startup validation rejects unknown keys and out-of-range values and prints every problem found. Provider secrets and cross-key checks (budget, prices, caps, and prompt file) run once the schema passes.
-- Secrets come from `FLUXER_BOT_TOKEN` plus whichever provider keys are active (`ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `EXA_API_KEY`), or their `*_FILE` variants, never both. The Fluxer token must look like `<application id>.<secret>`.
-- `[prices."<model>"]` adds a model or replaces a built-in one completely. Replacing Haiku 5.5 requires a `long_context` table. OpenCode Go models don't require `[prices]`.
+- Secrets come from `FLUXER_BOT_TOKEN` plus whichever provider keys are active (`ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `NEURALWATT_API_KEY`, `EXA_API_KEY`), or their `*_FILE` variants, never both. The Fluxer token must look like `<application id>.<secret>`.
+- `[prices."<model>"]` adds a model or replaces a built-in one completely. Replacing Haiku 5.5 requires a `long_context` table. OpenCode Go and Neuralwatt models don't require `[prices]`.
 - `model.system_prompt_file` and `health.heartbeat_file` resolve against the config's directory, and `data_dir` resolves against the working directory.
 - `CLANKER_HEARTBEAT_FILE` (default `/data/heartbeat`) must match a changed `data_dir` or `health.heartbeat_file`.
 - Each web tool takes `allowed_domains` or `blocked_domains`, not both.
@@ -277,7 +280,7 @@ One TOML file at `/config/clanker.toml` (or the path in `CLANKER_CONFIG`), docum
 
 - TypeScript 7 on Node.js 24.15 or newer (the container runs Node 26).
 - `@fluxerjs/rest`, `@fluxerjs/ws`, and `@fluxerjs/types` (not `@fluxerjs/core`'s `Client`, which caches message content and drops member events on cache misses). Clanker adds send retries, a 90-second READY watchdog, socket timeouts, and de-duplication.
-- `@anthropic-ai/sdk` (used for both Anthropic and OpenCode Go's Anthropic Messages endpoint), `zod`, `smol-toml`, Node's built-in `fetch` (for Exa), and `node:sqlite` (no native modules). `vitest` and `biome` are used for development.
+- `@anthropic-ai/sdk` (used for Anthropic and OpenCode Go's Anthropic Messages endpoint), `zod`, `smol-toml`, Node's built-in `fetch` (for Neuralwatt and Exa), and `node:sqlite` (no native modules). `vitest` and `biome` are used for development.
 - Exact versions in `package-lock.json`, installed without scripts.
 
 ## Repository layout
@@ -294,6 +297,7 @@ src/
   chain.ts          reply chains, session IDs
   replay.ts         exact-turn cache
   claude.ts         Anthropic and OpenCode Go streaming, client tool loop, errors
+  neuralwatt.ts     Neuralwatt Chat Completions streaming transport and cost/energy parsing
   exa.ts            Exa web search and fetch client
   render.ts         edits, sources, splitting
   spend.ts          costs, caps
@@ -311,7 +315,7 @@ clanker.example.toml, Containerfile, renovate.json
 ## Container and releases
 
 - The image is distroless `nodejs26-debian13:nonroot`, pinned by digest and running as UID 65532. With no native modules, arm64 builds without emulation.
-- At runtime, `/config` is read-only, `/data` holds the ledger and heartbeat, the root filesystem is read-only, capabilities are dropped, and no ports are opened. Outbound traffic goes only to `api.fluxer.app`, `gateway.fluxer.app`, `fluxerusercontent.com`, the configured provider hosts (`api.anthropic.com`, `opencode.ai`, `api.exa.ai`), and `health.ping_url`.
+- At runtime, `/config` is read-only, `/data` holds the ledger and heartbeat, the root filesystem is read-only, capabilities are dropped, and no ports are opened. Outbound traffic goes only to `api.fluxer.app`, `gateway.fluxer.app`, `fluxerusercontent.com`, the configured provider hosts (`api.anthropic.com`, `opencode.ai`, `api.neuralwatt.com`, `api.exa.ai`), and `health.ping_url`.
 - Exit code 78 means an invalid config or rejected bot token so service managers stop retrying. Exit code 70 is used for other fatal errors. On SIGTERM, answers get up to 15 seconds and the process exits within 20.
 - The heartbeat file is touched on each gateway heartbeat acknowledgement (about every 41 seconds) and must be younger than `CLANKER_HEARTBEAT_MAX_AGE` (120 seconds). Podman ignores `HEALTHCHECK` in OCI images, so Quadlet units set `HealthCmd=`.
 - A `vX.Y.Z` tag matching `package.json` pushes `ghcr.io/linus-sexy-tips/clanker:X.Y.Z` and `:X.Y` for amd64 and arm64, never `latest`. The image is cosign-signed by digest (keyless, identity `release.yml` at the tag), with build provenance for `gh attestation verify` and an SPDX SBOM on the GitHub release. Verification commands are in [deploy.md](deploy.md#verifying-the-image).

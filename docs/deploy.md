@@ -6,9 +6,9 @@ Setup with a rootless Podman Quadlet, Docker, or a source checkout.
 
 - Linux (amd64 or arm64) with systemd and Podman 5, Docker, or Node.js 24.15 or newer.
 - [cosign](https://github.com/sigstore/cosign) 3.1.4 or newer and `gh`.
-- Outbound HTTPS to `api.fluxer.app`, `gateway.fluxer.app`, `fluxerusercontent.com`, and the providers you configure (`api.anthropic.com`, `opencode.ai`, or `api.exa.ai`).
+- Outbound HTTPS to `api.fluxer.app`, `gateway.fluxer.app`, `fluxerusercontent.com`, and the providers you configure (`api.anthropic.com`, `opencode.ai`, `api.neuralwatt.com`, or `api.exa.ai`).
 - A Fluxer account with Manage Community in your community.
-- An Anthropic API account with billing, or an OpenCode Go subscription (plus an Exa API account if you use Exa for web search and fetch).
+- An Anthropic API account with billing, an OpenCode Go subscription, or a Neuralwatt account (plus an Exa API account if you use Exa for web search and fetch).
 
 ## Fluxer
 
@@ -17,7 +17,7 @@ Setup with a rootless Podman Quadlet, Docker, or a source checkout.
 3. Copy the **bot token** (`<application id>.<secret>`).
 4. Set an avatar and a bio that names the provider you use, for example:
 
-   > AI bot, not a person. The reply chain you send it goes to Anthropic (or OpenCode Go) to write the answer. Source: https://github.com/Linus-Sexy-Tips/clanker
+   > AI bot, not a person. The reply chain you send it goes to Anthropic (or OpenCode Go, or Neuralwatt) to write the answer. Source: https://github.com/Linus-Sexy-Tips/clanker
 
 5. Install it with this link while signed in:
 
@@ -32,7 +32,7 @@ Setup with a rootless Podman Quadlet, Docker, or a source checkout.
 
 ## Model and web providers
 
-Pick Anthropic, OpenCode Go, or both (one per tier), and pick Anthropic or Exa for web search and fetch.
+Pick Anthropic, OpenCode Go, Neuralwatt, or a mix (one per tier), and pick Anthropic or Exa for web search and fetch.
 
 ### Anthropic
 
@@ -48,10 +48,18 @@ Pick Anthropic, OpenCode Go, or both (one per tier), and pick Anthropic or Exa f
 4. If you pick a text-only model (such as `deepseek-v4-pro` or `glm-5.3`), set `context.max_images = 0`.
 5. You don't need `[prices]` entries for OpenCode Go models. OpenCode Go returns each call's allowance usage and balance charge directly, and Clanker counts both against your daily and monthly caps.
 
+### Neuralwatt
+
+1. In the [Neuralwatt portal](https://portal.neuralwatt.com), create a dedicated API key for the bot. Leave preview hosted tools (`nw_check_budget`, `nw_web_search`, and others) off on the bot's key so the gateway doesn't inject extra tool definitions into every prompt.
+2. Set `model.provider = "neuralwatt"` and `model.name` to a Neuralwatt model ID (for example `deepseek-v4.1-flash`, `kimi-k3.1-pro`, or a `-flex` variant). If you enable `[pro]`, also set `pro.model`.
+3. Set `tools.provider = "exa"`, or disable both `web_search` and `web_fetch`. Anthropic's server-side web tools don't work on Neuralwatt.
+4. If you pick a text-only model (such as `glm-5.3` or `ergo`), set `context.max_images = 0`.
+5. You don't need `[prices]` entries for Neuralwatt models. Clanker reads each call's exact energy-billed `request_cost_usd` from Neuralwatt's streaming `: cost` event and counts it against your daily and monthly caps.
+
 ### Exa
 
 1. In the [Exa dashboard](https://dashboard.exa.ai), create an API key.
-2. Set `tools.provider = "exa"` in `clanker.toml`. Exa works with both Anthropic and OpenCode Go models.
+2. Set `tools.provider = "exa"` in `clanker.toml`. Exa works with Anthropic, OpenCode Go, and Neuralwatt models.
 3. Clanker uses Exa's `/search` (`auto` mode, up to 8 results with `highlights`) and `/contents` (full page text, cached up to 24 hours with live-crawl fallback). Exa returns each call's cost in `costDollars`, which counts toward your spending caps.
 
 ## Config
@@ -62,7 +70,7 @@ Start from [clanker.example.toml](../clanker.example.toml) of your release. Set 
 - A relative `model.system_prompt_file` resolves against the config file's folder.
 - A `[prices."<model>"]` entry replaces the built-in one completely. For `claude-haiku-5-5`, it needs a `long_context` table.
 - If you change `data_dir` or `health.heartbeat_file`, set `CLANKER_HEARTBEAT_FILE` (default `/data/heartbeat`) to match. `CLANKER_HEARTBEAT_MAX_AGE` defaults to 120 seconds.
-- Provide only the secrets your config uses (`FLUXER_BOT_TOKEN`, plus `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, and `EXA_API_KEY` as needed). Set each secret as an environment variable or as `*_FILE`, not both.
+- Provide only the secrets your config uses (`FLUXER_BOT_TOKEN`, plus `ANTHROPIC_API_KEY`, `OPENCODE_API_KEY`, `NEURALWATT_API_KEY`, and `EXA_API_KEY` as needed). Set each secret as an environment variable or as `*_FILE`, not both.
 
 Clanker prints config problems by key and exits with code 78, just as it does for a rejected bot token.
 
@@ -108,6 +116,12 @@ For OpenCode Go:
 read -rsp 'OpenCode API key: ' s && echo && printf '%s' "$s" | podman secret create opencode_api_key - && unset s
 ```
 
+For Neuralwatt:
+
+```sh
+read -rsp 'Neuralwatt API key: ' s && echo && printf '%s' "$s" | podman secret create neuralwatt_api_key - && unset s
+```
+
 For Exa:
 
 ```sh
@@ -124,7 +138,7 @@ mkdir -p ~/clanker/config && curl -fsSL -o ~/clanker/config/clanker.toml https:/
 chmod 755 ~/clanker/config && chmod 644 ~/clanker/config/*
 ```
 
-Write the unit with your digest, version, and provider secrets (replace `anthropic_api_key` with `opencode_api_key` and add `exa_api_key` if you use OpenCode Go and Exa):
+Write the unit with your digest, version, and provider secrets (replace `anthropic_api_key` with `opencode_api_key` or `neuralwatt_api_key` and add `exa_api_key` if you use OpenCode Go or Neuralwatt with Exa):
 
 ```sh
 mkdir -p ~/.config/containers/systemd && cat > ~/.config/containers/systemd/clanker.container <<'EOF'
@@ -142,10 +156,12 @@ Volume=%h/clanker/config:/config:ro,Z
 Secret=fluxer_bot_token,target=/run/clanker/fluxer_bot_token
 Secret=anthropic_api_key,target=/run/clanker/anthropic_api_key
 # Secret=opencode_api_key,target=/run/clanker/opencode_api_key
+# Secret=neuralwatt_api_key,target=/run/clanker/neuralwatt_api_key
 # Secret=exa_api_key,target=/run/clanker/exa_api_key
 Environment=FLUXER_BOT_TOKEN_FILE=/run/clanker/fluxer_bot_token
 Environment=ANTHROPIC_API_KEY_FILE=/run/clanker/anthropic_api_key
 # Environment=OPENCODE_API_KEY_FILE=/run/clanker/opencode_api_key
+# Environment=NEURALWATT_API_KEY_FILE=/run/clanker/neuralwatt_api_key
 # Environment=EXA_API_KEY_FILE=/run/clanker/exa_api_key
 ReadOnly=true
 NoNewPrivileges=true
@@ -249,7 +265,7 @@ gh attestation verify oci://ghcr.io/linus-sexy-tips/clanker@sha256:<digest> --re
 
 To roll back, put the old digest back with the same `sed`, run `systemctl --user daemon-reload`, and restore the backup. Config changes need only a restart. `podman image prune -a` deletes unused images.
 
-To rotate a secret, stop the service, run `podman secret rm <secret_name>` (`fluxer_bot_token`, `anthropic_api_key`, `opencode_api_key`, or `exa_api_key`), create it again, and start the service.
+To rotate a secret, stop the service, run `podman secret rm <secret_name>` (`fluxer_bot_token`, `anthropic_api_key`, `opencode_api_key`, `neuralwatt_api_key`, or `exa_api_key`), create it again, and start the service.
 
 ## Backups
 

@@ -8,7 +8,7 @@
 #   /config  read-only: clanker.toml (path set by CLANKER_CONFIG, default /config/clanker.toml)
 #   /data    read-write: the spending ledger (clanker.db) and the heartbeat file
 #   Secrets: FLUXER_BOT_TOKEN_FILE plus the provider keys you use
-#            (ANTHROPIC_API_KEY_FILE, OPENCODE_API_KEY_FILE, EXA_API_KEY_FILE, or plain variables)
+#            (ANTHROPIC_API_KEY_FILE, OPENCODE_API_KEY_FILE, NEURALWATT_API_KEY_FILE, EXA_API_KEY_FILE, or plain variables)
 #   No ports. Runs as UID/GID 65532 and works with a read-only root filesystem.
 #
 # Podman ignores HEALTHCHECK in OCI-format images (which is what the release builds),
@@ -36,7 +36,7 @@ RUN npm run build \
 FROM gcr.io/distroless/nodejs26-debian13:nonroot@sha256:98f3e55809fbef854a14bbcfc7a83e70906ff818643b60ff1c997a1c9ff49ac9
 
 LABEL org.opencontainers.image.title="Clanker" \
-	org.opencontainers.image.description="Self-hosted Fluxer bot for Anthropic and OpenCode Go models" \
+	org.opencontainers.image.description="Self-hosted Fluxer bot for Anthropic, OpenCode Go, and Neuralwatt models" \
 	org.opencontainers.image.source="https://github.com/Linus-Sexy-Tips/clanker" \
 	org.opencontainers.image.url="https://github.com/Linus-Sexy-Tips/clanker" \
 	org.opencontainers.image.documentation="https://github.com/Linus-Sexy-Tips/clanker#readme" \
