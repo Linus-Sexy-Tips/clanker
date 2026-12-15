@@ -207,7 +207,7 @@ export interface FluxerClient extends FluxerApi {
 
 // ---------------------------------------------------------------- model side
 
-export type ModelProvider = "anthropic" | "opencode-go";
+export type ModelProvider = "anthropic" | "opencode-go" | "neuralwatt";
 export type WebProvider = "anthropic" | "exa";
 
 export type MessageParam = Anthropic.Messages.MessageParam;
@@ -263,9 +263,29 @@ export interface OpenCodeUsage {
 	};
 }
 
+/** Cost and energy fields attached to streaming `: cost` and `: energy` comments by Neuralwatt. */
+export interface NeuralwattUsage {
+	/** Billed cost for this request in USD, or null if the `: cost` comment was omitted. */
+	requestCostUsd: number | null;
+	/** Prompt-cache savings in USD at listed token prices, when reported. */
+	cacheSavingsUsd: number | null;
+	/** Remaining allowance balance in USD, when reported. */
+	allowanceRemainingUsd: number | null;
+	/** Consumed GPU energy in Joules, when measured. */
+	energyJoules: number | null;
+	/** Consumed GPU energy in kWh, when measured. */
+	energyKwh: number | null;
+	/** Energy attribution method label, when reported. */
+	attributionMethod: string | null;
+	/** Served backend model ID from `X-NW-Resolved-Model`, when reported. */
+	resolvedModel: string | null;
+	/** Service tier from `X-NW-Service-Tier` (`standard`, `flex`, `speed`), when reported. */
+	serviceTier: string | null;
+}
+
 /** Provider-reported cost and client-side web tool usage for one API call. */
 export interface CallCostMeta {
-	/** Provider-reported model cost in micro-dollars (e.g. OpenCode Go allowance + balance charge). */
+	/** Provider-reported model cost in micro-dollars (OpenCode Go allowance + charge, or Neuralwatt `request_cost_usd`). */
 	reportedCost?: Micros;
 	/** Client-side web searches executed for this call (e.g. Exa). */
 	webSearches?: number;
@@ -275,6 +295,8 @@ export interface CallCostMeta {
 	webCost?: Micros;
 	/** OpenCode Go usage metadata, when present. */
 	opencode?: OpenCodeUsage;
+	/** Neuralwatt usage and energy metadata, when present. */
+	neuralwatt?: NeuralwattUsage;
 }
 
 export interface TurnProgress {

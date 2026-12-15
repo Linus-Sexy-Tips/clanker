@@ -30,8 +30,8 @@ export function cacheWrites(usage: Usage): { w5m: number; w1h: number } {
 
 /**
  * Cost of one API call in whole micro-dollars (rounded up). Uses provider-reported cost when present
- * (OpenCode Go allowance + balance charge), else prices token usage from `prices`, plus any client web
- * tool cost (Exa).
+ * (OpenCode Go allowance + balance charge, or Neuralwatt `request_cost_usd`), else prices token usage
+ * from `prices`, plus any client web tool cost (Exa).
  */
 export function costOf(usage: Usage, prices: ModelPrices | null, meta?: CallCostMeta): Micros {
 	let modelCost = 0;

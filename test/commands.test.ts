@@ -128,6 +128,55 @@ describe("command texts", () => {
 		expect(s).toContain("pro: `kimi-k3.1-pro` (OpenCode Go, effort high)");
 		expect(s).toContain("web: Exa");
 		expect(notices.unavailable("opencode-go")).toContain("OpenCode Go");
+		expect(notices.unavailable("neuralwatt")).toContain("Neuralwatt");
 		expect(notices.unavailable("anthropic")).toContain("Claude");
+	});
+
+	it("help and status reflect Neuralwatt and Exa", () => {
+		const h = helpText({
+			botName: "Clanker",
+			provider: "neuralwatt",
+			model: "deepseek-v4.1-flash",
+			effort: "high",
+			dailyCap: 5_000_000,
+			monthlyCap: 150_000_000,
+			sourceUrl: "https://github.com/Linus-Sexy-Tips/clanker",
+			webSearch: true,
+			webFetch: true,
+			webProvider: "exa",
+			dms: false,
+		});
+		expect(h).toContain("with `deepseek-v4.1-flash` (effort high) via Neuralwatt.");
+		expect(h).toContain("sent to Neuralwatt to write the answer.");
+		expect(h).toContain("search the web and read links via Exa.");
+
+		const s = statusText({
+			version: "0.8.0",
+			uptimeMs: 60_000,
+			connection: "connected",
+			provider: "neuralwatt",
+			model: "deepseek-v4.1-flash",
+			effort: "high",
+			pro: { provider: "neuralwatt", model: "kimi-k3.1-pro", effort: "high" },
+			webProvider: "exa",
+			guilds: [],
+			today: {
+				requests: 1,
+				cost: 10_000,
+				inputTokens: 100,
+				cacheWriteTokens: 0,
+				cacheReadTokens: 100,
+				webSearches: 1,
+				webFetches: 0,
+			},
+			month: 10_000,
+			monthlyCap: 150_000_000,
+			replayEntries: 0,
+			active: 0,
+			queued: 0,
+		});
+		expect(s).toContain("`deepseek-v4.1-flash` (Neuralwatt, effort high)");
+		expect(s).toContain("pro: `kimi-k3.1-pro` (Neuralwatt, effort high)");
+		expect(s).toContain("web: Exa");
 	});
 });

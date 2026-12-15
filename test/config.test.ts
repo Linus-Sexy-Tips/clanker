@@ -58,6 +58,7 @@ describe("parseConfig", () => {
 			fluxerToken: "1234.abcdef",
 			anthropicApiKey: "sk-ant-test",
 			opencodeApiKey: null,
+			neuralwattApiKey: null,
 			exaApiKey: null,
 		});
 		expect(systemPrompt).toBe(
@@ -190,6 +191,7 @@ users = [123]`,
 			fluxerToken: "999.secretpart",
 			anthropicApiKey: "sk-file",
 			opencodeApiKey: null,
+			neuralwattApiKey: null,
 			exaApiKey: null,
 		});
 
@@ -336,6 +338,7 @@ provider = "exa"`,
 			fluxerToken: "1234.abcdef",
 			anthropicApiKey: null,
 			opencodeApiKey: "oc_sk_test",
+			neuralwattApiKey: null,
 			exaApiKey: "exa_test",
 		});
 		expect(loaded.systemPrompt).toContain("numbered like [1]");
@@ -433,7 +436,75 @@ model = "claude-sonnet-5-5"`,
 			`${minimal}\n[model]\nprovider = "opencode-go"\nname = "claude-haiku-5-5"\n[tools]\nprovider = "exa"`,
 			goEnv,
 		).fingerprint;
+		const d = parseConfig(
+			`${minimal}\n[model]\nprovider = "neuralwatt"\nname = "claude-haiku-5-5"\n[tools]\nprovider = "exa"`,
+			{ FLUXER_BOT_TOKEN: "1234.abcdef", NEURALWATT_API_KEY: "nw_test", EXA_API_KEY: "exa_test" },
+		).fingerprint;
 		expect(a).not.toBe(b);
 		expect(a).not.toBe(c);
+		expect(c).not.toBe(d);
+	});
+});
+
+describe("Neuralwatt provider config", () => {
+	const nwEnv = { FLUXER_BOT_TOKEN: "1234.abcdef", NEURALWATT_API_KEY: "nw_sk_test", EXA_API_KEY: "exa_test" };
+
+	it("accepts Neuralwatt with Exa web tools without ANTHROPIC_API_KEY or [prices]", () => {
+		const loaded = parseConfig(
+			`${minimal}
+[model]
+provider = "neuralwatt"
+name = "deepseek-v4.1-flash"
+[tools]
+provider = "exa"
+[pro]
+enabled = true
+model = "kimi-k3.1-pro"`,
+			nwEnv,
+		);
+		expect(loaded.config.model.provider).toBe("neuralwatt");
+		expect(loaded.config.model.name).toBe("deepseek-v4.1-flash");
+		expect(loaded.pro?.config.model.provider).toBe("neuralwatt");
+		expect(loaded.pro?.config.model.name).toBe("kimi-k3.1-pro");
+		expect(loaded.prices).toBeNull();
+		expect(loaded.pro?.prices).toBeNull();
+		expect(loaded.secrets).toEqual({
+			fluxerToken: "1234.abcdef",
+			anthropicApiKey: null,
+			opencodeApiKey: null,
+			neuralwattApiKey: "nw_sk_test",
+			exaApiKey: "exa_test",
+		});
+	});
+
+	it("requires model.name, pro.model, NEURALWATT_API_KEY, and Exa or disabled web tools", () => {
+		expect(
+			errorOf(() => parseConfig(`${minimal}\n[model]\nprovider = "neuralwatt"\n[tools]\nprovider = "exa"`, nwEnv)),
+		).toMatch(/^model\.name: set a model ID when model\.provider is "neuralwatt"/m);
+
+		expect(
+			errorOf(() =>
+				parseConfig(
+					`${minimal}\n[model]\nprovider = "neuralwatt"\nname = "deepseek-v4.1-flash"\n[tools]\nprovider = "exa"\n[pro]\nenabled = true`,
+					nwEnv,
+				),
+			),
+		).toMatch(/^pro\.model: set a model ID when the pro tier uses "neuralwatt"/m);
+
+		expect(
+			errorOf(() => parseConfig(`${minimal}\n[model]\nprovider = "neuralwatt"\nname = "deepseek-v4.1-flash"`, nwEnv)),
+		).toMatch(/tools\.provider: Anthropic web tools only work/);
+
+		expect(
+			errorOf(() =>
+				parseConfig(
+					`${minimal}\n[model]\nprovider = "neuralwatt"\nname = "deepseek-v4.1-flash"\n[tools]\nprovider = "exa"`,
+					{
+						FLUXER_BOT_TOKEN: "1234.abcdef",
+						EXA_API_KEY: "exa_test",
+					},
+				),
+			),
+		).toMatch(/NEURALWATT_API_KEY \(or NEURALWATT_API_KEY_FILE\) is not set/);
 	});
 });

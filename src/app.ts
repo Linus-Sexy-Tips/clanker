@@ -1182,9 +1182,13 @@ export class App {
 					? kind === "auth"
 						? "OpenCode Go rejected my API key or subscription. Check OPENCODE_API_KEY and your Go plan."
 						: "OpenCode Go refused a request because of a usage limit or billing problem (5-hour, weekly, or monthly limit, or no credit left). Check the OpenCode Console."
-					: kind === "auth"
-						? "The Anthropic API rejected my API key. Check ANTHROPIC_API_KEY."
-						: "The Anthropic API refused a request because of a spend limit or billing problem (workspace limit, usage tier cap, or no credit left). Check the Console.",
+					: err.provider === "neuralwatt"
+						? kind === "auth"
+							? "Neuralwatt rejected my API key. Check NEURALWATT_API_KEY."
+							: "Neuralwatt refused a request because of a budget, allowance, or credit limit. Check the Neuralwatt dashboard."
+						: kind === "auth"
+							? "The Anthropic API rejected my API key. Check ANTHROPIC_API_KEY."
+							: "The Anthropic API refused a request because of a spend limit or billing problem (workspace limit, usage tier cap, or no credit left). Check the Console.",
 			);
 			return;
 		}
@@ -1278,7 +1282,11 @@ function insertBatchAnswers(
 
 /** Where a failed answer went wrong, for the owner alert. */
 function failureLabel(err: unknown): string {
-	if (err instanceof ClaudeError) return `${err.provider === "opencode-go" ? "OpenCode Go" : "Claude"} ${err.kind}`;
+	if (err instanceof ClaudeError) {
+		const who =
+			err.provider === "opencode-go" ? "OpenCode Go" : err.provider === "neuralwatt" ? "Neuralwatt" : "Claude";
+		return `${who} ${err.kind}`;
+	}
 	if (err instanceof FluxerRequestError) return `Fluxer ${err.status ?? err.code ?? "network error"}`;
 	return err instanceof Error ? err.name : "unknown error";
 }

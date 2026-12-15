@@ -11,6 +11,7 @@ import { createExaWebTools } from "./exa.js";
 import { createFluxerClient } from "./fluxer.js";
 import { Guards } from "./guards.js";
 import { createLogger } from "./log.js";
+import { createNeuralwattTransport } from "./neuralwatt.js";
 import { NoticeIds, ReplayCache } from "./replay.js";
 import { Spend } from "./spend.js";
 import { Store } from "./store.js";
@@ -102,6 +103,12 @@ async function main(): Promise<void> {
 			provider: "opencode-go",
 			version: ver,
 			log: log.child({ part: "opencode-go" }),
+		});
+	}
+	if (secrets.neuralwattApiKey) {
+		transports.neuralwatt = createNeuralwattTransport(secrets.neuralwattApiKey, {
+			version: ver,
+			log: log.child({ part: "neuralwatt" }),
 		});
 	}
 	const webTools = secrets.exaApiKey

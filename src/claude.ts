@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Talking to the model provider (Anthropic API or OpenCode Go): request parameters from the config,
-// the SDK transport, error classification, and ClaudeRunner, which streams one answer (with
+// Talking to the model provider (Anthropic API, OpenCode Go, or Neuralwatt): request parameters from
+// the config, the SDK transport, error classification, and ClaudeRunner, which streams one answer (with
 // pause_turn, Exa client web tools, and stray tool call continuations) and reports progress.
 
 import Anthropic, {
@@ -26,6 +26,7 @@ import {
 	type MessageParam,
 	type Micros,
 	type ModelProvider,
+	type NeuralwattUsage,
 	type OpenCodeUsage,
 	type StreamEvent,
 	type StreamRequestOptions,
@@ -438,7 +439,7 @@ export interface RunHooks {
 }
 
 export interface RunOptions {
-	/** Stable conversation session ID sent as `x-opencode-session` on OpenCode Go requests. */
+	/** Stable conversation session ID sent as `x-opencode-session` (OpenCode Go) or `x-nw-conversation-id` (Neuralwatt). */
 	sessionId?: string;
 }
 
@@ -446,7 +447,7 @@ export interface RunnerOptions {
 	loaded: LoadedConfig;
 	/** Single transport (used for any provider not listed in `transports`). */
 	transport?: ClaudeTransport;
-	/** Per-provider transports when Anthropic and OpenCode Go are both in use. */
+	/** Per-provider transports when multiple model providers are in use. */
 	transports?: Partial<Record<ModelProvider, ClaudeTransport>>;
 	/** Client-side web search/fetch implementation (Exa), used when `tools.provider = "exa"`. */
 	webTools?: WebTools;
@@ -525,10 +526,33 @@ function reportedMicros(oc: OpenCodeUsage): Micros {
 	return total === 0 ? 0 : Math.ceil(total * 1_000_000 - 1e-6);
 }
 
-/** What one API call has shown so far, for the accounting of calls that fail or carry OpenCode metadata. */
+function usdMicros(dollars: number): Micros {
+	return dollars === 0 ? 0 : Math.ceil(dollars * 1_000_000 - 1e-6);
+}
+
+/** Extracts Neuralwatt cost and energy metadata attached to `message_delta.usage` by the Neuralwatt transport. */
+export function parseNeuralwattUsage(rawUsage: unknown): NeuralwattUsage | null {
+	if (typeof rawUsage !== "object" || rawUsage === null) return null;
+	const nw = (rawUsage as { neuralwatt?: unknown }).neuralwatt;
+	if (typeof nw !== "object" || nw === null) return null;
+	const o = nw as Record<string, unknown>;
+	return {
+		requestCostUsd: nonNeg(o.requestCostUsd),
+		cacheSavingsUsd: nonNeg(o.cacheSavingsUsd),
+		allowanceRemainingUsd: nonNeg(o.allowanceRemainingUsd),
+		energyJoules: nonNeg(o.energyJoules),
+		energyKwh: nonNeg(o.energyKwh),
+		attributionMethod: str(o.attributionMethod),
+		resolvedModel: str(o.resolvedModel),
+		serviceTier: str(o.serviceTier),
+	};
+}
+
+/** What one API call has shown so far, for the accounting of calls that fail or carry provider metadata. */
 class CallState {
 	usage: Usage | null = null;
 	opencode: OpenCodeUsage | null = null;
+	neuralwatt: NeuralwattUsage | null = null;
 	contentStarted = false;
 	/** message_stop arrived: the stream delivered the whole message. */
 	complete = false;
@@ -545,14 +569,22 @@ class CallState {
 			if (this.usage) this.usage = mergeUsage(this.usage, event.usage);
 			const oc = parseOpenCodeUsage(event.usage);
 			if (oc) this.opencode = oc;
+			const nw = parseNeuralwattUsage(event.usage);
+			if (nw) this.neuralwatt = nw;
 		} else if (event.type === "message_stop") {
 			this.complete = true;
 		}
 	}
 
 	callMeta(): CallCostMeta | undefined {
-		if (!this.opencode) return undefined;
-		return { reportedCost: reportedMicros(this.opencode), opencode: this.opencode };
+		if (this.opencode) return { reportedCost: reportedMicros(this.opencode), opencode: this.opencode };
+		if (this.neuralwatt) {
+			return {
+				...(this.neuralwatt.requestCostUsd !== null ? { reportedCost: usdMicros(this.neuralwatt.requestCostUsd) } : {}),
+				neuralwatt: this.neuralwatt,
+			};
+		}
+		return undefined;
 	}
 }
 
@@ -1303,7 +1335,11 @@ export class ClaudeRunner {
 		const perCallDeadlineMs = this.fixedDeadlineMs ?? callDeadlineMs(tier.config);
 		const params: MessageCreateParams = container ? { ...base, container } : base;
 		const reqOpts: StreamRequestOptions | undefined =
-			provider === "opencode-go" && sessionId ? { headers: { "x-opencode-session": sessionId } } : undefined;
+			sessionId && provider === "opencode-go"
+				? { headers: { "x-opencode-session": sessionId } }
+				: sessionId && provider === "neuralwatt"
+					? { headers: { "x-nw-conversation-id": sessionId } }
+					: undefined;
 		for (let attempt = 1; ; attempt++) {
 			const remainingMs = turnDeadlineAt - this.clock.now();
 			if (remainingMs <= 0) {
@@ -1422,6 +1458,7 @@ export class ClaudeRunner {
 		const u = message.usage;
 		const oc = meta?.opencode;
 		const ocTokens = oc?.tokens;
+		const nw = meta?.neuralwatt;
 		this.log.info("claude call", {
 			provider,
 			model: message.model,
@@ -1438,6 +1475,16 @@ export class ClaudeRunner {
 						billingSource: oc.billingSource,
 						allowanceUsd: oc.allowanceUsd,
 						listCostUsd: oc.listCostUsd,
+					}
+				: {}),
+			...(nw
+				? {
+						...(nw.resolvedModel ? { resolvedModel: nw.resolvedModel } : {}),
+						...(nw.serviceTier ? { serviceTier: nw.serviceTier } : {}),
+						...(nw.requestCostUsd !== null ? { requestCostUsd: nw.requestCostUsd } : {}),
+						...(nw.energyKwh !== null ? { energyKwh: nw.energyKwh } : {}),
+						...(nw.energyJoules !== null ? { energyJoules: nw.energyJoules } : {}),
+						...(nw.attributionMethod ? { attributionMethod: nw.attributionMethod } : {}),
 					}
 				: {}),
 			...(message.stop_details ? { refusalCategory: message.stop_details.category } : {}),

@@ -6,7 +6,14 @@ import { formatDate, formatDuration } from "./time.js";
 import type { ConnectionState, Micros, ModelProvider, WebProvider } from "./types.js";
 
 function providerLabel(provider: ModelProvider): string {
-	return provider === "opencode-go" ? "OpenCode Go" : "Anthropic";
+	switch (provider) {
+		case "opencode-go":
+			return "OpenCode Go";
+		case "neuralwatt":
+			return "Neuralwatt";
+		default:
+			return "Anthropic";
+	}
 }
 
 export interface HelpInfo {
@@ -43,7 +50,7 @@ export function helpText(i: HelpInfo): string {
 	const modelLine =
 		provider === "anthropic"
 			? `with Claude (\`${i.model}\`, effort ${i.effort}) from Anthropic.`
-			: `with \`${i.model}\` (effort ${i.effort}) via OpenCode Go.`;
+			: `with \`${i.model}\` (effort ${i.effort}) via ${providerLabel(provider)}.`;
 	return [
 		`**${i.botName}** is an AI assistant: a bot, not a person. It answers ${i.pro ? "you (pro) " : ""}${modelLine}`,
 		"",
@@ -232,7 +239,7 @@ export const notices = {
 		`This reply chain is too long for me (my limit is ${maxMessages} messages or about ${maxTokens.toLocaleString("en-US")} tokens). Please start a new one by mentioning me in a fresh message.`,
 	busy: () => "I'm busy with other requests right now. Please try again in a minute.",
 	unavailable: (provider: ModelProvider = "anthropic") =>
-		`Sorry, I can't reach ${provider === "opencode-go" ? "OpenCode Go" : "Claude"} right now. Please try again in a few minutes.`,
+		`Sorry, I can't reach ${provider === "opencode-go" ? "OpenCode Go" : provider === "neuralwatt" ? "Neuralwatt" : "Claude"} right now. Please try again in a few minutes.`,
 	failed: () => "Sorry, something went wrong while I was answering. Please try again in a few minutes.",
 	refusal: () => "Sorry, I can't help with that request.",
 	cutOff: () => "_(Answer cut off: it reached the length limit.)_",

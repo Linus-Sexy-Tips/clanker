@@ -1306,4 +1306,24 @@ describe("security audit regressions", () => {
 		);
 		expect(unpricedDms).toHaveLength(1);
 	});
+
+	it("sends Neuralwatt-specific owner alerts and unavailable notices on auth and spend_limit errors", async () => {
+		const t = setup();
+		t.runner
+			.next(async () => {
+				throw new ClaudeError("Invalid API key", "auth", 401, { provider: "neuralwatt" });
+			})
+			.next(async () => {
+				throw new ClaudeError("Insufficient credits", "spend_limit", 402, { provider: "neuralwatt" });
+			});
+		await t.say({ author: allowed, content: `${t.mention} first`, mentions: t.botMentions });
+		await t.say({ author: allowed, content: `${t.mention} second`, mentions: t.botMentions });
+		const channelNotices = t.fluxer.sent.filter((m) => m.channelId === "500").map((m) => m.content);
+		expect(channelNotices.every((c) => c.includes("can't reach Neuralwatt"))).toBe(true);
+		const dms = t.fluxer.sent.filter((m) => m.channelId === "dm-1").map((m) => m.content);
+		expect(dms.some((c) => c.includes("Neuralwatt rejected my API key. Check NEURALWATT_API_KEY."))).toBe(true);
+		expect(
+			dms.some((c) => c.includes("Neuralwatt refused a request because of a budget, allowance, or credit limit.")),
+		).toBe(true);
+	});
 });
