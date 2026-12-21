@@ -437,12 +437,17 @@ model = "claude-sonnet-5-5"`,
 			goEnv,
 		).fingerprint;
 		const d = parseConfig(
+			`${minimal}\n[model]\nprovider = "opencode-zen"\nname = "claude-haiku-5-5"\n[tools]\nprovider = "exa"`,
+			goEnv,
+		).fingerprint;
+		const e = parseConfig(
 			`${minimal}\n[model]\nprovider = "neuralwatt"\nname = "claude-haiku-5-5"\n[tools]\nprovider = "exa"`,
 			{ FLUXER_BOT_TOKEN: "1234.abcdef", NEURALWATT_API_KEY: "nw_test", EXA_API_KEY: "exa_test" },
 		).fingerprint;
 		expect(a).not.toBe(b);
 		expect(a).not.toBe(c);
 		expect(c).not.toBe(d);
+		expect(d).not.toBe(e);
 	});
 });
 
@@ -506,5 +511,50 @@ model = "kimi-k3.1-pro"`,
 				),
 			),
 		).toMatch(/NEURALWATT_API_KEY \(or NEURALWATT_API_KEY_FILE\) is not set/);
+	});
+
+	it("accepts OpenCode Zen standalone or mixed with Neuralwatt", () => {
+		const mixed = parseConfig(
+			`${minimal}
+[model]
+provider = "neuralwatt"
+name = "deepseek-v4.1-flash"
+[tools]
+provider = "exa"
+[pro]
+enabled = true
+provider = "opencode-zen"
+model = "deepseek-v4.1-flash-ultra-fast"`,
+			{ ...nwEnv, OPENCODE_API_KEY: "oc_sk_zen" },
+		);
+		expect(mixed.config.model.provider).toBe("neuralwatt");
+		expect(mixed.pro?.config.model.provider).toBe("opencode-zen");
+		expect(mixed.pro?.config.model.name).toBe("deepseek-v4.1-flash-ultra-fast");
+		expect(mixed.pro?.prices).toBeNull();
+		expect(mixed.secrets).toEqual({
+			fluxerToken: "1234.abcdef",
+			anthropicApiKey: null,
+			opencodeApiKey: "oc_sk_zen",
+			neuralwattApiKey: "nw_sk_test",
+			exaApiKey: "exa_test",
+		});
+
+		expect(
+			errorOf(() =>
+				parseConfig(`${minimal}\n[model]\nprovider = "opencode-zen"\nname = "deepseek-v4.1-flash-ultra-fast"`, {
+					FLUXER_BOT_TOKEN: "1234.abcdef",
+					OPENCODE_API_KEY: "oc_sk_zen",
+				}),
+			),
+		).toMatch(/tools\.provider: Anthropic web tools only work/);
+
+		expect(
+			errorOf(() =>
+				parseConfig(
+					`${minimal}\n[model]\nprovider = "opencode-zen"\nname = "deepseek-v4.1-flash-ultra-fast"\n[tools]\nprovider = "exa"`,
+					{ FLUXER_BOT_TOKEN: "1234.abcdef", EXA_API_KEY: "exa_test" },
+				),
+			),
+		).toMatch(/OPENCODE_API_KEY \(or OPENCODE_API_KEY_FILE\) is not set/);
 	});
 });

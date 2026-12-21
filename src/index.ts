@@ -99,11 +99,15 @@ async function main(): Promise<void> {
 		});
 	}
 	if (secrets.opencodeApiKey) {
-		transports["opencode-go"] = createTransport(secrets.opencodeApiKey, {
-			provider: "opencode-go",
-			version: ver,
-			log: log.child({ part: "opencode-go" }),
-		});
+		for (const provider of ["opencode-go", "opencode-zen"] as const) {
+			if (config.model.provider === provider || loaded.pro?.config.model.provider === provider) {
+				transports[provider] = createTransport(secrets.opencodeApiKey, {
+					provider,
+					version: ver,
+					log: log.child({ part: provider }),
+				});
+			}
+		}
 	}
 	if (secrets.neuralwattApiKey) {
 		transports.neuralwatt = createNeuralwattTransport(secrets.neuralwattApiKey, {

@@ -128,6 +128,7 @@ describe("command texts", () => {
 		expect(s).toContain("pro: `kimi-k3.1-pro` (OpenCode Go, effort high)");
 		expect(s).toContain("web: Exa");
 		expect(notices.unavailable("opencode-go")).toContain("OpenCode Go");
+		expect(notices.unavailable("opencode-zen")).toContain("OpenCode Zen");
 		expect(notices.unavailable("neuralwatt")).toContain("Neuralwatt");
 		expect(notices.unavailable("anthropic")).toContain("Claude");
 	});
@@ -178,5 +179,52 @@ describe("command texts", () => {
 		expect(s).toContain("`deepseek-v4.1-flash` (Neuralwatt, effort high)");
 		expect(s).toContain("pro: `kimi-k3.1-pro` (Neuralwatt, effort high)");
 		expect(s).toContain("web: Exa");
+	});
+
+	it("help and status reflect OpenCode Zen and mixed tiers", () => {
+		const h = helpText({
+			botName: "Clanker",
+			provider: "opencode-zen",
+			model: "deepseek-v4.1-flash-ultra-fast",
+			effort: "high",
+			dailyCap: 10_000_000,
+			monthlyCap: 150_000_000,
+			sourceUrl: "https://github.com/Linus-Sexy-Tips/clanker",
+			webSearch: true,
+			webFetch: true,
+			webProvider: "exa",
+			dms: false,
+			pro: true,
+		});
+		expect(h).toContain("with `deepseek-v4.1-flash-ultra-fast` (effort high) via OpenCode Zen.");
+		expect(h).toContain("sent to OpenCode Zen to write the answer.");
+
+		const s = statusText({
+			version: "0.9.0",
+			uptimeMs: 60_000,
+			connection: "connected",
+			provider: "neuralwatt",
+			model: "deepseek-v4.1-flash",
+			effort: "high",
+			pro: { provider: "opencode-zen", model: "deepseek-v4.1-flash-ultra-fast", effort: "high" },
+			webProvider: "exa",
+			guilds: [],
+			today: {
+				requests: 1,
+				cost: 10_000,
+				inputTokens: 100,
+				cacheWriteTokens: 0,
+				cacheReadTokens: 100,
+				webSearches: 1,
+				webFetches: 0,
+			},
+			month: 10_000,
+			monthlyCap: 150_000_000,
+			replayEntries: 0,
+			active: 0,
+			queued: 0,
+		});
+		expect(s).toContain("`deepseek-v4.1-flash` (Neuralwatt, effort high)");
+		expect(s).toContain("pro: `deepseek-v4.1-flash-ultra-fast` (OpenCode Zen, effort high)");
 	});
 });

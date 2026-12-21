@@ -207,7 +207,7 @@ export interface FluxerClient extends FluxerApi {
 
 // ---------------------------------------------------------------- model side
 
-export type ModelProvider = "anthropic" | "opencode-go" | "neuralwatt";
+export type ModelProvider = "anthropic" | "opencode-go" | "opencode-zen" | "neuralwatt";
 export type WebProvider = "anthropic" | "exa";
 
 export type MessageParam = Anthropic.Messages.MessageParam;
@@ -243,7 +243,7 @@ export interface WebSource {
 	kind: "search" | "fetch";
 }
 
-/** Cost and token fields attached to `message_delta.usage` by OpenCode Go. */
+/** Cost and token fields attached to `message_delta.usage` by OpenCode Go and OpenCode Zen. */
 export interface OpenCodeUsage {
 	billingSource: string | null;
 	/** Balance charge in USD (0 inside Go limits). */
@@ -285,7 +285,7 @@ export interface NeuralwattUsage {
 
 /** Provider-reported cost and client-side web tool usage for one API call. */
 export interface CallCostMeta {
-	/** Provider-reported model cost in micro-dollars (OpenCode Go allowance + charge, or Neuralwatt `request_cost_usd`). */
+	/** Provider-reported model cost in micro-dollars (OpenCode Go/Zen allowance + charge, or Neuralwatt `request_cost_usd`). */
 	reportedCost?: Micros;
 	/** Client-side web searches executed for this call (e.g. Exa). */
 	webSearches?: number;
@@ -293,7 +293,7 @@ export interface CallCostMeta {
 	webFetches?: number;
 	/** Client-side web tool cost in micro-dollars (e.g. Exa). */
 	webCost?: Micros;
-	/** OpenCode Go usage metadata, when present. */
+	/** OpenCode Go or OpenCode Zen usage metadata, when present. */
 	opencode?: OpenCodeUsage;
 	/** Neuralwatt usage and energy metadata, when present. */
 	neuralwatt?: NeuralwattUsage;

@@ -9,6 +9,8 @@ function providerLabel(provider: ModelProvider): string {
 	switch (provider) {
 		case "opencode-go":
 			return "OpenCode Go";
+		case "opencode-zen":
+			return "OpenCode Zen";
 		case "neuralwatt":
 			return "Neuralwatt";
 		default:
@@ -239,7 +241,7 @@ export const notices = {
 		`This reply chain is too long for me (my limit is ${maxMessages} messages or about ${maxTokens.toLocaleString("en-US")} tokens). Please start a new one by mentioning me in a fresh message.`,
 	busy: () => "I'm busy with other requests right now. Please try again in a minute.",
 	unavailable: (provider: ModelProvider = "anthropic") =>
-		`Sorry, I can't reach ${provider === "opencode-go" ? "OpenCode Go" : provider === "neuralwatt" ? "Neuralwatt" : "Claude"} right now. Please try again in a few minutes.`,
+		`Sorry, I can't reach ${provider === "anthropic" ? "Claude" : providerLabel(provider)} right now. Please try again in a few minutes.`,
 	failed: () => "Sorry, something went wrong while I was answering. Please try again in a few minutes.",
 	refusal: () => "Sorry, I can't help with that request.",
 	cutOff: () => "_(Answer cut off: it reached the length limit.)_",

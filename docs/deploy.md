@@ -8,7 +8,7 @@ Setup with a rootless Podman Quadlet, Docker, or a source checkout.
 - [cosign](https://github.com/sigstore/cosign) 3.1.4 or newer and `gh`.
 - Outbound HTTPS to `api.fluxer.app`, `gateway.fluxer.app`, `fluxerusercontent.com`, and the providers you configure (`api.anthropic.com`, `opencode.ai`, `api.neuralwatt.com`, or `api.exa.ai`).
 - A Fluxer account with Manage Community in your community.
-- An Anthropic API account with billing, an OpenCode Go subscription, or a Neuralwatt account (plus an Exa API account if you use Exa for web search and fetch).
+- An Anthropic API account with billing, an OpenCode Console account (Go subscription or Zen balance), or a Neuralwatt account (plus an Exa API account if you use Exa for web search and fetch).
 
 ## Fluxer
 
@@ -17,7 +17,7 @@ Setup with a rootless Podman Quadlet, Docker, or a source checkout.
 3. Copy the **bot token** (`<application id>.<secret>`).
 4. Set an avatar and a bio that names the provider you use, for example:
 
-   > AI bot, not a person. The reply chain you send it goes to Anthropic (or OpenCode Go, or Neuralwatt) to write the answer. Source: https://github.com/Linus-Sexy-Tips/clanker
+   > AI bot, not a person. The reply chain you send it goes to Anthropic (or OpenCode, or Neuralwatt) to write the answer. Source: https://github.com/Linus-Sexy-Tips/clanker
 
 5. Install it with this link while signed in:
 
@@ -32,7 +32,7 @@ Setup with a rootless Podman Quadlet, Docker, or a source checkout.
 
 ## Model and web providers
 
-Pick Anthropic, OpenCode Go, Neuralwatt, or a mix (one per tier), and pick Anthropic or Exa for web search and fetch.
+Pick Anthropic, OpenCode Go, OpenCode Zen, Neuralwatt, or a mix (one per tier), and pick Anthropic or Exa for web search and fetch.
 
 ### Anthropic
 
@@ -48,6 +48,13 @@ Pick Anthropic, OpenCode Go, Neuralwatt, or a mix (one per tier), and pick Anthr
 4. If you pick a text-only model (such as `deepseek-v4-pro` or `glm-5.3`), set `context.max_images = 0`.
 5. You don't need `[prices]` entries for OpenCode Go models. OpenCode Go returns each call's allowance usage and balance charge directly, and Clanker counts both against your daily and monthly caps.
 
+### OpenCode Zen
+
+1. In the [OpenCode Console](https://opencode.ai/console), add pay-as-you-go balance (and optionally set a monthly budget cap) and create an API key.
+2. Set `model.provider = "opencode-zen"` (or `pro.provider = "opencode-zen"`) and set `model.name` (or `pro.model`) to a Zen model ID (for example `deepseek-v4.1-flash-ultra-fast`, `deepseek-v4.1-flash`, or `kimi-k3.1-pro`).
+3. Set `tools.provider = "exa"`, or disable both `web_search` and `web_fetch`. Anthropic's server-side web tools don't work on OpenCode Zen.
+4. You don't need `[prices]` entries for OpenCode Zen models. OpenCode Zen returns each call's exact balance charge directly, and Clanker counts it against your daily and monthly caps.
+
 ### Neuralwatt
 
 1. In the [Neuralwatt portal](https://portal.neuralwatt.com), create a dedicated API key for the bot. Leave preview hosted tools (`nw_check_budget`, `nw_web_search`, and others) off on the bot's key so the gateway doesn't inject extra tool definitions into every prompt.
@@ -59,7 +66,7 @@ Pick Anthropic, OpenCode Go, Neuralwatt, or a mix (one per tier), and pick Anthr
 ### Exa
 
 1. In the [Exa dashboard](https://dashboard.exa.ai), create an API key.
-2. Set `tools.provider = "exa"` in `clanker.toml`. Exa works with Anthropic, OpenCode Go, and Neuralwatt models.
+2. Set `tools.provider = "exa"` in `clanker.toml`. Exa works with Anthropic, OpenCode Go, OpenCode Zen, and Neuralwatt models.
 3. Clanker uses Exa's `/search` (`auto` mode, up to 8 results with `highlights`) and `/contents` (full page text, cached up to 24 hours with live-crawl fallback). Exa returns each call's cost in `costDollars`, which counts toward your spending caps.
 
 ## Config
@@ -110,7 +117,7 @@ For Anthropic:
 read -rsp 'Anthropic API key: ' s && echo && printf '%s' "$s" | podman secret create anthropic_api_key - && unset s
 ```
 
-For OpenCode Go:
+For OpenCode Go or OpenCode Zen:
 
 ```sh
 read -rsp 'OpenCode API key: ' s && echo && printf '%s' "$s" | podman secret create opencode_api_key - && unset s
@@ -138,7 +145,7 @@ mkdir -p ~/clanker/config && curl -fsSL -o ~/clanker/config/clanker.toml https:/
 chmod 755 ~/clanker/config && chmod 644 ~/clanker/config/*
 ```
 
-Write the unit with your digest, version, and provider secrets (replace `anthropic_api_key` with `opencode_api_key` or `neuralwatt_api_key` and add `exa_api_key` if you use OpenCode Go or Neuralwatt with Exa):
+Write the unit with your digest, version, and provider secrets (replace `anthropic_api_key` with `opencode_api_key` or `neuralwatt_api_key`, or include both for mixed tiers, and add `exa_api_key` if you use Exa):
 
 ```sh
 mkdir -p ~/.config/containers/systemd && cat > ~/.config/containers/systemd/clanker.container <<'EOF'

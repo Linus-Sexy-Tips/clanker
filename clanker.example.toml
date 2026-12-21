@@ -5,7 +5,7 @@
 # Secrets come from environment variables, not this file:
 #   FLUXER_BOT_TOKEN     (always required)
 #   ANTHROPIC_API_KEY    (when any active tier uses model.provider = "anthropic")
-#   OPENCODE_API_KEY     (when any active tier uses model.provider = "opencode-go")
+#   OPENCODE_API_KEY     (when any active tier uses "opencode-go" or "opencode-zen")
 #   NEURALWATT_API_KEY   (when any active tier uses model.provider = "neuralwatt")
 #   EXA_API_KEY          (when tools.provider = "exa" and web_search or web_fetch is enabled)
 # Each variable also accepts a *_FILE variant with the path of a file holding the value.
@@ -33,15 +33,15 @@ enabled = true                            # users allowed by ID can DM the bot (
 groups = true                             # answer mentions and replies in group DMs (false = leave them)
 
 [model]
-provider = "anthropic"                    # "anthropic", "opencode-go", or "neuralwatt"
-name = "claude-haiku-5-5"                 # required for "opencode-go" and "neuralwatt" (e.g. "deepseek-v4.1-flash")
+provider = "anthropic"                    # "anthropic", "opencode-go", "opencode-zen", or "neuralwatt"
+name = "claude-haiku-5-5"                 # required for non-Anthropic providers (e.g. "deepseek-v4.1-flash")
 effort = "medium"                         # low, medium, high, xhigh, or max
 max_tokens = 8000                         # includes thinking
 system_prompt_file = ""                   # empty = built-in prompt (relative paths resolve from this file)
 personality = ""                          # personality and style section (empty = built-in, `personality set` overrides)
 
 [tools]
-provider = "anthropic"                    # "anthropic" or "exa" (set "exa" for OpenCode Go or Neuralwatt with web tools)
+provider = "anthropic"                    # "anthropic" or "exa" (set "exa" for OpenCode or Neuralwatt with web tools)
 
 [tools.web_search]
 enabled = true
@@ -87,7 +87,7 @@ max_queue = 8                             # requests waiting for a slot (more ge
 # user_daily_usd = 10.00
 
 # Prices in USD per million tokens. Built in for claude-haiku-5-5, claude-sonnet-5-5, and claude-opus-5-5.
-# Required for unknown Anthropic models, optional for OpenCode Go and Neuralwatt (both report cost per call).
+# Required for unknown Anthropic models, optional for OpenCode Go, OpenCode Zen, and Neuralwatt (all report cost per call).
 # An entry here replaces the built-in one completely.
 # [prices."claude-some-model"]
 # input = 1.0
@@ -112,7 +112,7 @@ enabled = false
 users = []                                # example: ["1234567890"]
 roles = []                                # example: ["4567890123"]
 # provider = "anthropic"                  # optional: defaults to model.provider
-model = "claude-sonnet-5-5"               # required for "opencode-go" and "neuralwatt" (e.g. "kimi-k3.1-pro")
+model = "claude-sonnet-5-5"               # required for non-Anthropic providers (e.g. "deepseek-v4.1-flash-ultra-fast")
 effort = "high"
 max_tokens = 16000                        # includes thinking
 web_search_max_uses = 10

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Talking to the model provider (Anthropic API, OpenCode Go, or Neuralwatt): request parameters from
-// the config, the SDK transport, error classification, and ClaudeRunner, which streams one answer (with
-// pause_turn, Exa client web tools, and stray tool call continuations) and reports progress.
+// Talking to the model provider (Anthropic API, OpenCode Go, OpenCode Zen, or Neuralwatt): request
+// parameters from the config, the SDK transport, error classification, and ClaudeRunner, which streams
+// one answer (with pause_turn, Exa client web tools, and stray tool call continuations) and reports progress.
 
 import Anthropic, {
 	AnthropicError,
@@ -43,6 +43,8 @@ import {
 const ANTHROPIC_BASE_URL = "https://api.anthropic.com";
 /** OpenCode Go's Anthropic Messages endpoint, which serves and translates all Go text models. */
 const OPENCODE_GO_BASE_URL = "https://opencode.ai/inference/go/anthropic";
+/** OpenCode Zen's Anthropic Messages endpoint, which serves and translates pay-as-you-go Console models. */
+const OPENCODE_ZEN_BASE_URL = "https://opencode.ai/inference/anthropic";
 /** Part of the 400 message when a replayed thinking block doesn't match its prefix. */
 const THINKING_MISMATCH_TEXT = "bound to a different conversation";
 /**
@@ -151,9 +153,9 @@ function apiErrorKind(
 	if (type === "overloaded_error" || status === 529) return "overloaded";
 	if (type === "billing_error" || status === 402 || code === TIER_CAP_CODE) return "spend_limit";
 	if (type === "EntitlementError") {
-		return /limit|quota|allowance|credit|billing/i.test(message) ? "spend_limit" : "auth";
+		return /limit|quota|allowance|credit|billing|budget|spend/i.test(message) ? "spend_limit" : "auth";
 	}
-	if (status === 429 && (type === "UsageLimitError" || /usage limit|allowance|quota/i.test(message))) {
+	if (status === 429 && (type === "UsageLimitError" || /usage limit|allowance|quota|budget|spend/i.test(message))) {
 		return "spend_limit";
 	}
 	const invalid = status === 400 || (status === null && type === "invalid_request_error");
@@ -374,23 +376,22 @@ function sdkLogger(log: Logger | undefined): SdkLogger {
 	return { error: forward("error"), warn: forward("warn"), info: forward("info"), debug: forward("debug") };
 }
 
-/** The real transport: the SDK's streaming helper on the Anthropic Messages API or OpenCode Go. */
+/** The real transport: the SDK's streaming helper on the Anthropic Messages API, OpenCode Go, or OpenCode Zen. */
 export function createTransport(apiKey: string, opts: TransportOptions = {}): ClaudeTransport {
 	const provider = opts.provider ?? "anthropic";
+	const openCode = provider === "opencode-go" || provider === "opencode-zen";
 	if (!apiKey) {
 		throw new Error(
-			provider === "opencode-go"
-				? "createTransport: the OpenCode API key is empty"
-				: "createTransport: the Anthropic API key is empty",
+			openCode ? "createTransport: the OpenCode API key is empty" : "createTransport: the Anthropic API key is empty",
 		);
 	}
 	const client = new Anthropic({
 		// Passed explicitly, so the SDK reads no other credential from the environment or disk.
-		...(provider === "opencode-go"
+		...(openCode
 			? {
 					apiKey: null,
 					authToken: apiKey,
-					baseURL: OPENCODE_GO_BASE_URL,
+					baseURL: provider === "opencode-zen" ? OPENCODE_ZEN_BASE_URL : OPENCODE_GO_BASE_URL,
 					defaultHeaders: { "user-agent": `clanker/${opts.version ?? "0.0.0"}` },
 				}
 			: {
@@ -439,7 +440,7 @@ export interface RunHooks {
 }
 
 export interface RunOptions {
-	/** Stable conversation session ID sent as `x-opencode-session` (OpenCode Go) or `x-nw-conversation-id` (Neuralwatt). */
+	/** Stable conversation session ID sent as `x-opencode-session` (OpenCode Go/Zen) or `x-nw-conversation-id` (Neuralwatt). */
 	sessionId?: string;
 }
 
@@ -485,7 +486,7 @@ function nonNeg(v: unknown): number | null {
 }
 
 /**
- * Extracts OpenCode Go's `cost` and `opencode` metadata from a `message_delta` usage object.
+ * Extracts OpenCode Go/Zen's `cost` and `opencode` metadata from a `message_delta` usage object.
  * The Anthropic SDK strips unknown fields from `finalMessage().usage`, so we read them from the raw event.
  */
 export function parseOpenCodeUsage(rawUsage: unknown): OpenCodeUsage | null {
@@ -1335,7 +1336,7 @@ export class ClaudeRunner {
 		const perCallDeadlineMs = this.fixedDeadlineMs ?? callDeadlineMs(tier.config);
 		const params: MessageCreateParams = container ? { ...base, container } : base;
 		const reqOpts: StreamRequestOptions | undefined =
-			sessionId && provider === "opencode-go"
+			sessionId && (provider === "opencode-go" || provider === "opencode-zen")
 				? { headers: { "x-opencode-session": sessionId } }
 				: sessionId && provider === "neuralwatt"
 					? { headers: { "x-nw-conversation-id": sessionId } }

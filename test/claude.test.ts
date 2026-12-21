@@ -1607,6 +1607,79 @@ ${extra}`,
 		});
 	});
 
+	it("createTransport targets OpenCode Zen with Bearer auth, custom User-Agent, x-opencode-session, and balance cost", async () => {
+		const seen: Array<{ url: string; headers: Headers }> = [];
+		const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			seen.push({ url: String(input), headers: new Headers(init?.headers) });
+			const msg = apiMessage([text("Hello")], { model: "deepseek-v4.1-flash-ultra-fast" });
+			const events = streamEvents(msg).map((ev) =>
+				ev.type === "message_delta"
+					? {
+							...ev,
+							usage: {
+								...ev.usage,
+								cost: 0.0001416,
+								opencode: {
+									billing_source: "balance",
+									list_cost: 0.0001416,
+									tokens: { input: 46, output: 18, reasoning: 15, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0 },
+								},
+							},
+						}
+					: ev,
+			);
+			return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), {
+				status: 200,
+				headers: { "content-type": "text/event-stream" },
+			});
+		};
+		const loaded = parseConfig(
+			`owner_id = "1"
+[model]
+provider = "opencode-zen"
+name = "deepseek-v4.1-flash-ultra-fast"
+[tools]
+provider = "exa"`,
+			goEnv,
+		);
+		const transport = createTransport("oc_sk_live", {
+			provider: "opencode-zen",
+			version: "0.9.0",
+			fetch: fakeFetch,
+			maxRetries: 0,
+			log: quietLog,
+		});
+		const runner = new ClaudeRunner({ loaded, transports: { "opencode-zen": transport }, log: quietLog });
+		const calls: Array<{ usage: Usage | null; model: string; meta?: CallCostMeta }> = [];
+		const res = await runner.run(
+			USER,
+			{
+				progress: { onText: () => {}, onToolStatus: () => {} },
+				onCallEnd: (u, m, meta) => calls.push({ usage: u, model: m, meta }),
+			},
+			loaded,
+			{ sessionId: "ses_zen123" },
+		);
+
+		expect(res.stop).toBe("end_turn");
+		expect(seen).toHaveLength(1);
+		expect(seen[0]?.url).toBe("https://opencode.ai/inference/anthropic/v1/messages");
+		expect(seen[0]?.headers.get("authorization")).toBe("Bearer oc_sk_live");
+		expect(seen[0]?.headers.get("x-api-key")).toBeNull();
+		expect(seen[0]?.headers.get("user-agent")).toBe("clanker/0.9.0");
+		expect(seen[0]?.headers.get("x-opencode-session")).toBe("ses_zen123");
+		expect(calls[0]?.meta).toEqual({
+			reportedCost: 142,
+			opencode: {
+				billingSource: "balance",
+				costUsd: 0.0001416,
+				allowanceUsd: 0,
+				listCostUsd: 0.0001416,
+				tokens: { input: 46, output: 18, reasoning: 15, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 },
+			},
+		});
+	});
+
 	it("parseOpenCodeUsage returns null for normal Anthropic usage and parses OpenCode metadata", () => {
 		expect(parseOpenCodeUsage({ input_tokens: 10, output_tokens: 5 })).toBeNull();
 		expect(

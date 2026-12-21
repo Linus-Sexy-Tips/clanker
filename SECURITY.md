@@ -21,7 +21,7 @@ In scope: the code in this repository, the image `ghcr.io/linus-sexy-tips/clanke
 
 Out of scope:
 
-- Bugs in Fluxer, Anthropic, OpenCode Go, Neuralwatt, Exa, or a dependency (report those upstream, and here too if Clanker must change).
+- Bugs in Fluxer, Anthropic, OpenCode, Neuralwatt, Exa, or a dependency (report those upstream, and here too if Clanker must change).
 - Jailbreaks and wrong answers, unless they lead to a problem above.
 - Attacks that need control of the host, the config, or the secrets.
 - Load an allowed user can cause within the operator's limits.

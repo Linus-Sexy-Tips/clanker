@@ -138,7 +138,7 @@ export const ConfigSchema = z.strictObject({
 
 	model: z
 		.strictObject({
-			provider: z.enum(["anthropic", "opencode-go", "neuralwatt"]).prefault("anthropic"),
+			provider: z.enum(["anthropic", "opencode-go", "opencode-zen", "neuralwatt"]).prefault("anthropic"),
 			name: z.string().min(1).optional(),
 			effort: z.enum(["low", "medium", "high", "xhigh", "max"]).prefault("medium"),
 			max_tokens: int(1024, 128_000).prefault(8000),
@@ -228,7 +228,7 @@ export const ConfigSchema = z.strictObject({
 			enabled: z.boolean().prefault(false),
 			users: idList,
 			roles: idList,
-			provider: z.enum(["anthropic", "opencode-go", "neuralwatt"]).optional(),
+			provider: z.enum(["anthropic", "opencode-go", "opencode-zen", "neuralwatt"]).optional(),
 			model: z.string().min(1).optional(),
 			effort: z.enum(["low", "medium", "high", "xhigh", "max"]).prefault("high"),
 			max_tokens: int(1024, 128_000).prefault(16_000),
@@ -290,7 +290,7 @@ export interface Tier {
 	config: Config;
 	/** basePrompt, the tier's tool limits, and the personality section, as sent to the model. */
 	systemPrompt: string;
-	/** Token prices for Anthropic models, or optional fallback prices for OpenCode Go and Neuralwatt models. */
+	/** Token prices for Anthropic models, or optional fallback prices for OpenCode Go, OpenCode Zen, and Neuralwatt models. */
 	prices: ModelPrices | null;
 	/** Hash of everything that changes the request prefix. Replay entries only match the same fingerprint. */
 	fingerprint: string;
@@ -358,7 +358,7 @@ export function ratesFor(prices: ModelPrices, prompt: number): Rates {
 
 /**
  * The prices for a model: the [prices] entry, else the built-in one. Required for Anthropic;
- * optional for OpenCode Go and Neuralwatt (which report actual cost on every response).
+ * optional for OpenCode Go, OpenCode Zen, and Neuralwatt (which report actual cost on every response).
  */
 function pricesFor(
 	config: Config,
@@ -487,11 +487,7 @@ export function parseConfig(tomlText: string, env: Env, opts: ParseOptions = {})
 	if (config.pro.enabled) activeProviders.add(config.pro.provider);
 	const webEnabled = config.tools.web_search.enabled || config.tools.web_fetch.enabled;
 
-	if (
-		webEnabled &&
-		config.tools.provider === "anthropic" &&
-		(activeProviders.has("opencode-go") || activeProviders.has("neuralwatt"))
-	) {
+	if (webEnabled && config.tools.provider === "anthropic" && [...activeProviders].some((p) => p !== "anthropic")) {
 		problems.push(
 			'tools.provider: Anthropic web tools only work with model.provider = "anthropic"; set tools.provider = "exa" or disable web_search and web_fetch',
 		);
@@ -500,7 +496,10 @@ export function parseConfig(tomlText: string, env: Env, opts: ParseOptions = {})
 	const secrets: Secrets = {
 		fluxerToken,
 		anthropicApiKey: activeProviders.has("anthropic") ? secret(env, "ANTHROPIC_API_KEY", read, problems) : null,
-		opencodeApiKey: activeProviders.has("opencode-go") ? secret(env, "OPENCODE_API_KEY", read, problems) : null,
+		opencodeApiKey:
+			activeProviders.has("opencode-go") || activeProviders.has("opencode-zen")
+				? secret(env, "OPENCODE_API_KEY", read, problems)
+				: null,
 		neuralwattApiKey: activeProviders.has("neuralwatt") ? secret(env, "NEURALWATT_API_KEY", read, problems) : null,
 		exaApiKey: webEnabled && config.tools.provider === "exa" ? secret(env, "EXA_API_KEY", read, problems) : null,
 	};

@@ -1326,4 +1326,24 @@ describe("security audit regressions", () => {
 			dms.some((c) => c.includes("Neuralwatt refused a request because of a budget, allowance, or credit limit.")),
 		).toBe(true);
 	});
+
+	it("sends OpenCode Zen-specific owner alerts and unavailable notices on auth and spend_limit errors", async () => {
+		const t = setup();
+		t.runner
+			.next(async () => {
+				throw new ClaudeError("Invalid API key", "auth", 401, { provider: "opencode-zen" });
+			})
+			.next(async () => {
+				throw new ClaudeError("Monthly budget reached", "spend_limit", 402, { provider: "opencode-zen" });
+			});
+		await t.say({ author: allowed, content: `${t.mention} first`, mentions: t.botMentions });
+		await t.say({ author: allowed, content: `${t.mention} second`, mentions: t.botMentions });
+		const channelNotices = t.fluxer.sent.filter((m) => m.channelId === "500").map((m) => m.content);
+		expect(channelNotices.every((c) => c.includes("can't reach OpenCode Zen"))).toBe(true);
+		const dms = t.fluxer.sent.filter((m) => m.channelId === "dm-1").map((m) => m.content);
+		expect(dms.some((c) => c.includes("OpenCode Zen rejected my API key. Check OPENCODE_API_KEY."))).toBe(true);
+		expect(
+			dms.some((c) => c.includes("OpenCode Zen refused a request because of a spend limit or billing problem")),
+		).toBe(true);
+	});
 });

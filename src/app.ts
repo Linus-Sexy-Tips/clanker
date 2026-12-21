@@ -1182,13 +1182,17 @@ export class App {
 					? kind === "auth"
 						? "OpenCode Go rejected my API key or subscription. Check OPENCODE_API_KEY and your Go plan."
 						: "OpenCode Go refused a request because of a usage limit or billing problem (5-hour, weekly, or monthly limit, or no credit left). Check the OpenCode Console."
-					: err.provider === "neuralwatt"
+					: err.provider === "opencode-zen"
 						? kind === "auth"
-							? "Neuralwatt rejected my API key. Check NEURALWATT_API_KEY."
-							: "Neuralwatt refused a request because of a budget, allowance, or credit limit. Check the Neuralwatt dashboard."
-						: kind === "auth"
-							? "The Anthropic API rejected my API key. Check ANTHROPIC_API_KEY."
-							: "The Anthropic API refused a request because of a spend limit or billing problem (workspace limit, usage tier cap, or no credit left). Check the Console.",
+							? "OpenCode Zen rejected my API key. Check OPENCODE_API_KEY."
+							: "OpenCode Zen refused a request because of a spend limit or billing problem (budget limit or no credit left). Check the OpenCode Console."
+						: err.provider === "neuralwatt"
+							? kind === "auth"
+								? "Neuralwatt rejected my API key. Check NEURALWATT_API_KEY."
+								: "Neuralwatt refused a request because of a budget, allowance, or credit limit. Check the Neuralwatt dashboard."
+							: kind === "auth"
+								? "The Anthropic API rejected my API key. Check ANTHROPIC_API_KEY."
+								: "The Anthropic API refused a request because of a spend limit or billing problem (workspace limit, usage tier cap, or no credit left). Check the Console.",
 			);
 			return;
 		}
@@ -1284,7 +1288,13 @@ function insertBatchAnswers(
 function failureLabel(err: unknown): string {
 	if (err instanceof ClaudeError) {
 		const who =
-			err.provider === "opencode-go" ? "OpenCode Go" : err.provider === "neuralwatt" ? "Neuralwatt" : "Claude";
+			err.provider === "opencode-go"
+				? "OpenCode Go"
+				: err.provider === "opencode-zen"
+					? "OpenCode Zen"
+					: err.provider === "neuralwatt"
+						? "Neuralwatt"
+						: "Claude";
 		return `${who} ${err.kind}`;
 	}
 	if (err instanceof FluxerRequestError) return `Fluxer ${err.status ?? err.code ?? "network error"}`;

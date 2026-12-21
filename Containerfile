@@ -36,7 +36,7 @@ RUN npm run build \
 FROM gcr.io/distroless/nodejs26-debian13:nonroot@sha256:98f3e55809fbef854a14bbcfc7a83e70906ff818643b60ff1c997a1c9ff49ac9
 
 LABEL org.opencontainers.image.title="Clanker" \
-	org.opencontainers.image.description="Self-hosted Fluxer bot for Anthropic, OpenCode Go, and Neuralwatt models" \
+	org.opencontainers.image.description="Self-hosted Fluxer bot for Anthropic, OpenCode, and Neuralwatt models" \
 	org.opencontainers.image.source="https://github.com/Linus-Sexy-Tips/clanker" \
 	org.opencontainers.image.url="https://github.com/Linus-Sexy-Tips/clanker" \
 	org.opencontainers.image.documentation="https://github.com/Linus-Sexy-Tips/clanker#readme" \
