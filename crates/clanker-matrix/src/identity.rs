@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use crate::{config::Matrix, state::State};
 use anyhow::{Context, Result, ensure};
-use clanker_core::{Permanent, V, config::secret};
+use clanker_core::{Permanent, Startup, V, config::secret};
 use matrix_sdk::{
     Client, SessionMeta, SessionTokens, SqliteCryptoStore,
     authentication::matrix::MatrixSession,
@@ -51,9 +51,100 @@ pub async fn whoami(http: &reqwest::Client, m: &Matrix, token: &str) -> Result<(
     }
     anyhow::bail!("Matrix unavailable")
 }
+pub fn context(error: anyhow::Error, description: &str) -> anyhow::Error {
+    if error.is::<Startup>() {
+        error
+    } else {
+        error.context(Startup(description.into()))
+    }
+}
+
+pub async fn open_store(path: &Path, pass: &str) -> Result<SqliteCryptoStore> {
+    SqliteCryptoStore::open(path, Some(pass))
+        .await
+        .map_err(|e| match e {
+            matrix_sdk_sqlite::OpenStoreError::InitCipher(_) => {
+                Permanent("cannot unlock Matrix crypto store, check MATRIX_STORE_PASSPHRASE".into())
+                    .into()
+            }
+            _ => anyhow::Error::new(e).context(Startup("cannot open Matrix crypto store".into())),
+        })
+}
+
+// The SDK can return a cached identity even after querying the homeserver.
+// Check the actual response before committing the binding.
+async fn confirm_identity(client: &Client, store: &SqliteCryptoStore, key: &str) -> Result<()> {
+    use matrix_sdk::ruma::api::client::keys::get_keys;
+    use matrix_sdk_crypto::types::{
+        DeviceKeys, MasterPubkey, SelfSigningPubkey, UserSigningPubkey,
+    };
+    let user = client.user_id().context("missing user")?;
+    let device = client.device_id().context("missing device")?;
+    let local = store.load_identity().await?.context("missing identity")?;
+    let mut query = get_keys::v3::Request::new();
+    query
+        .device_keys
+        .insert(user.to_owned(), vec![device.to_owned()]);
+    let response = client.send(query).await?;
+    let master: MasterPubkey = response
+        .master_keys
+        .get(user)
+        .context("missing master key")?
+        .deserialize_as_unchecked()?;
+    let signing: SelfSigningPubkey = response
+        .self_signing_keys
+        .get(user)
+        .context("missing self-signing key")?
+        .deserialize_as_unchecked()?;
+    let users: UserSigningPubkey = response
+        .user_signing_keys
+        .get(user)
+        .context("missing user-signing key")?
+        .deserialize_as_unchecked()?;
+    let published: DeviceKeys = response
+        .device_keys
+        .get(user)
+        .and_then(|d| d.get(device))
+        .context("missing device")?
+        .deserialize_as_unchecked()?;
+    ensure!(
+        local.master_public_key().await.as_ref() == Some(&master)
+            && local.self_signing_public_key().await.as_ref() == Some(&signing)
+            && local.user_signing_public_key().await.as_ref() == Some(&users)
+            && published.user_id == user
+            && published.device_id == device
+            && published
+                .ed25519_key()
+                .is_some_and(|k| k.to_base64() == key),
+        "published identity mismatch"
+    );
+    signing.verify_device_keys(&published)?;
+    Ok(())
+}
+
 pub async fn open(m: &Matrix, dir: &Path, init: bool) -> Result<(Client, State)> {
     let token = secret("MATRIX_ACCESS_TOKEN").map_err(clanker_core::configuration)?;
     let pass = secret("MATRIX_STORE_PASSPHRASE").map_err(clanker_core::configuration)?;
+    open_with_credentials(m, dir, init, token, &pass)
+        .await
+        .map_err(|e| {
+            context(
+                e,
+                if init {
+                    "Matrix initialization failed"
+                } else {
+                    "Matrix startup failed"
+                },
+            )
+        })
+}
+pub(super) async fn open_with_credentials(
+    m: &Matrix,
+    dir: &Path,
+    init: bool,
+    token: String,
+    pass: &str,
+) -> Result<(Client, State)> {
     let crypto = dir.join("crypto");
     let path = dir.join("state.db");
     let has_crypto = crypto.join("matrix-sdk-crypto.sqlite3").is_file();
@@ -67,18 +158,22 @@ pub async fn open(m: &Matrix, dir: &Path, init: bool) -> Result<(Client, State)>
             path.is_file() || !crypto.exists(),
             Permanent("unbound Matrix crypto store".into())
         );
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir)
+            .context(Startup("cannot create Matrix data directory".into()))?;
     }
     let http = clanker_core::http()?;
-    whoami(&http, m, &token).await?;
-    let db = State::open(&path, init)?;
+    whoami(&http, m, &token)
+        .await
+        .context(Startup("Matrix whoami failed".into()))?;
+    let db =
+        State::open(&path, init).context(Startup("cannot open Matrix state database".into()))?;
     let pending = init && db.initializing(m)?;
     let pinned = if pending { db.pending_key()? } else { None };
     ensure!(
         has_crypto || pending && pinned.is_none(),
         Permanent("missing Matrix crypto store".into())
     );
-    let store = SqliteCryptoStore::open(&crypto, Some(&pass)).await?;
+    let store = open_store(&crypto, pass).await?;
     let account = store.load_account().await?;
     if let Some(account) = account {
         ensure!(
@@ -111,7 +206,7 @@ pub async fn open(m: &Matrix, dir: &Path, init: bool) -> Result<(Client, State)>
         .homeserver_url(&m.homeserver_url)
         .http_client(http)
         .request_config(RequestConfig::new().retry_limit(4))
-        .sqlite_store(&crypto, Some(&pass));
+        .sqlite_store(&crypto, Some(pass));
     if m.e2ee.strict_verification {
         builder = builder
             .with_decryption_settings(DecryptionSettings {
@@ -119,7 +214,10 @@ pub async fn open(m: &Matrix, dir: &Path, init: bool) -> Result<(Client, State)>
             })
             .with_room_key_recipient_strategy(CollectStrategy::IdentityBasedStrategy);
     }
-    let client = builder.build().await?;
+    let client = builder
+        .build()
+        .await
+        .context(Startup("cannot initialize Matrix client and stores".into()))?;
     client
         .restore_session(MatrixSession {
             meta: SessionMeta {
@@ -137,9 +235,14 @@ pub async fn open(m: &Matrix, dir: &Path, init: bool) -> Result<(Client, State)>
     let key = enc.ed25519_key().await.context("missing device key")?;
     if pending {
         db.pin(&key)?;
-        enc.bootstrap_cross_signing_if_needed(None)
+        enc.bootstrap_cross_signing(None).await.context(Startup(
+            "cross-signing failed, check account and interactive auth requirements".into(),
+        ))?;
+        confirm_identity(&client, &store, &key)
             .await
-            .context("cross-signing failed, check account and interactive auth requirements")?;
+            .context(Startup(
+                "could not confirm published Matrix signing keys and device".into(),
+            ))?;
     }
     ensure!(
         enc.cross_signing_status()
@@ -150,14 +253,20 @@ pub async fn open(m: &Matrix, dir: &Path, init: bool) -> Result<(Client, State)>
     const RECOVERY: &str = "clanker.pending_recovery";
     if pending {
         let storage = enc.secret_storage();
-        let enabled = storage.is_enabled().await?;
+        let enabled = storage
+            .is_enabled()
+            .await
+            .context(Startup("cannot check Matrix secret storage".into()))?;
         let previous = store.get_custom_value(RECOVERY).await?;
         ensure!(
             !enabled || previous.is_some(),
             Permanent("refusing to replace existing secret storage".into())
         );
         if m.e2ee.key_backup && !enc.backups().are_enabled().await {
-            enc.recovery().enable_backup().await?;
+            enc.recovery()
+                .enable_backup()
+                .await
+                .context(Startup("cannot enable Matrix key backup".into()))?;
         }
         ensure!(
             m.e2ee.key_backup == enc.backups().are_enabled().await,
@@ -174,7 +283,11 @@ pub async fn open(m: &Matrix, dir: &Path, init: bool) -> Result<(Client, State)>
             store
                 .set_custom_value(RECOVERY, new.to_base58().into_bytes())
                 .await?;
-            storage.create_secret_store().with_key(&new).await?
+            storage
+                .create_secret_store()
+                .with_key(&new)
+                .await
+                .context(Startup("cannot publish Matrix secret storage".into()))?
         };
         db.bind(m, &key)?;
         println!("{}", recovery.secret_storage_key());
@@ -202,7 +315,10 @@ pub async fn verify(client: &Client, target: &str) -> Result<()> {
     let sync = async {
         let mut settings = SyncSettings::default().timeout(Duration::from_secs(10));
         loop {
-            let r = client.sync_once(settings.clone()).await?;
+            let r = client
+                .sync_once(settings.clone())
+                .await
+                .context(Startup("Matrix sync failed during verification".into()))?;
             settings = settings.token(r.next_batch);
         }
     };
@@ -210,9 +326,13 @@ pub async fn verify(client: &Client, target: &str) -> Result<()> {
         let identity = client
             .encryption()
             .request_user_identity(&user)
-            .await?
-            .context("no published identity")?;
-        let request = identity.request_verification().await?;
+            .await
+            .context(Startup("cannot query verification target identity".into()))?
+            .context(Startup("no published identity".into()))?;
+        let request = identity
+            .request_verification()
+            .await
+            .context(Startup("cannot send verification request".into()))?;
         eprintln!("Accept the verification request as {target}.");
         let sas = loop {
             match request.state() {
@@ -222,9 +342,11 @@ pub async fn verify(client: &Client, target: &str) -> Result<()> {
                     }
                 }
                 VerificationRequestState::Transitioned { verification } => {
-                    break verification.sas().context("SAS required")?;
+                    break verification.sas().context(Startup("SAS required".into()))?;
                 }
-                VerificationRequestState::Cancelled(_) => anyhow::bail!("verification cancelled"),
+                VerificationRequestState::Cancelled(_) => {
+                    anyhow::bail!(Startup("verification cancelled".into()))
+                }
                 _ => {}
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -233,7 +355,10 @@ pub async fn verify(client: &Client, target: &str) -> Result<()> {
             sas.accept().await?;
         }
         while !sas.can_be_presented() {
-            ensure!(!sas.is_cancelled(), "verification cancelled");
+            ensure!(
+                !sas.is_cancelled(),
+                Startup("verification cancelled".into())
+            );
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         eprintln!(
@@ -256,11 +381,14 @@ pub async fn verify(client: &Client, target: &str) -> Result<()> {
         .await?;
         if !ok {
             sas.mismatch().await?;
-            anyhow::bail!("verification rejected")
+            anyhow::bail!(Startup("verification rejected".into()))
         }
         sas.confirm().await?;
         while !sas.is_done() {
-            ensure!(!sas.is_cancelled(), "verification cancelled");
+            ensure!(
+                !sas.is_cancelled(),
+                Startup("verification cancelled".into())
+            );
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         ensure!(
@@ -269,7 +397,7 @@ pub async fn verify(client: &Client, target: &str) -> Result<()> {
                 .get_user_identity(&user)
                 .await?
                 .is_some_and(|i| i.is_verified()),
-            "identity not verified"
+            Startup("identity not verified".into())
         );
         eprintln!("Verified {target}.");
         Ok(())

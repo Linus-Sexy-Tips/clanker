@@ -375,9 +375,8 @@ pub fn secret(name: &str) -> Result<String> {
         "set only one of {name} and {name}_FILE"
     );
     let s = match file {
-        Some(path) => {
-            fs::read_to_string(path).with_context(|| format!("cannot read {name}_FILE"))?
-        }
+        Some(path) => fs::read_to_string(path)
+            .with_context(|| crate::Startup(format!("cannot read {name}_FILE")))?,
         None => direct.unwrap_or_default(),
     };
     ensure!(!s.trim().is_empty(), "missing {name}");
@@ -784,7 +783,9 @@ impl Settings {
             include_str!("prompt.txt").trim().into()
         } else {
             fs::read_to_string(dir.join(&c.model.system_prompt_file))
-                .context("model.system_prompt_file: unable to read prompt")?
+                .context(crate::Startup(
+                    "model.system_prompt_file: unable to read prompt".into(),
+                ))?
                 .trim()
                 .to_owned()
         };

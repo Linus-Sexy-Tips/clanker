@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+mod homeserver;
 use crate::{
     app, config,
     event::{Message, Trust},
@@ -218,7 +219,9 @@ fn binding_claims_and_thread_roots_survive_restart() {
     assert!(db.claim("$paid", 101, 100, false).unwrap());
     db.joined(ROOM, 100, Some(OWNER)).unwrap();
     db.remember(ROOM, "$thread").unwrap();
-    db.advance("sync").unwrap();
+    assert!(db.pending_join(ROOM).unwrap());
+    db.advance("sync", &[ROOM]).unwrap();
+    assert!(!db.pending_join(ROOM).unwrap());
     drop(db);
     let db = State::open(&path, false).unwrap();
     assert!(!db.claim("$paid", 101, 100, false).unwrap());
@@ -316,10 +319,13 @@ async fn wrong_store_passphrase_fails() {
             .await
             .unwrap(),
     );
-    assert!(
-        matrix_sdk::SqliteCryptoStore::open(dir.path(), Some("wrong"))
-            .await
-            .is_err()
+    let error = identity::open_store(dir.path(), "wrong")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        clanker_core::startup_error(&error),
+        std::process::ExitCode::from(78)
     );
 }
 
@@ -489,6 +495,9 @@ fn pills_and_display_names_parse_operator_commands() {
         "Clanker: block user @u:host",
         "@Clanker, block user @u:host",
         "Clanker block user @u:host",
+        "[Clanker](https://matrix.to/#/@clanker:example.org) block user @u:host",
+        "[Clanker](https://matrix.to/#/@clanker:example.org?via=example.org)! block user @u:host",
+        "[@clanker:example.org](https://matrix.to/#/%40clanker%3Aexample.org): block user @u:host",
     ] {
         let mut m = message(body);
         for formatted in [true, false] {
@@ -520,6 +529,19 @@ fn pills_and_display_names_parse_operator_commands() {
             );
         }
     }
+}
+#[test]
+fn markdown_mention_must_target_the_bot() {
+    let m = message("[Clanker](https://matrix.to/#/@other:example.org) block user @u:host");
+    assert!(
+        m.addressed(BOT, "!clanker", false, false, false, None)
+            .is_none()
+    );
+    assert_eq!(
+        m.addressed(BOT, "!clanker", true, false, false, None)
+            .unwrap(),
+        m.body()
+    );
 }
 #[test]
 fn edit_author_and_plain_body_and_echo() {

@@ -7,8 +7,9 @@ mod media;
 mod reply;
 mod rest;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use app::App;
+use clanker_core::Startup;
 use clanker_core::{
     V,
     config::{Settings, id, secret},
@@ -32,7 +33,8 @@ fn start() -> Result<(Arc<App>, watch::Receiver<V>)> {
         std::env::var("CLANKER_CONFIG").unwrap_or_else(|_| "/config/clanker.toml".into()),
     );
     let s = Settings::parse(
-        &std::fs::read_to_string(&path)?,
+        &std::fs::read_to_string(&path)
+            .context(Startup("cannot read configuration file".into()))?,
         path.parent().unwrap_or(Path::new(".")),
     )
     .map_err(clanker_core::configuration)?;
@@ -50,8 +52,9 @@ fn start() -> Result<(Arc<App>, watch::Receiver<V>)> {
     let rest = rest::Rest::new(&s.config.api_url, token.into())?;
     let providers = Providers::load(&s.config).map_err(clanker_core::configuration)?;
     let dir = Path::new(&s.config.data_dir);
-    std::fs::create_dir_all(dir)?;
-    let store = Store::open(dir.join("clanker.db"))?;
+    std::fs::create_dir_all(dir).context(Startup("cannot create data directory".into()))?;
+    let store = Store::open(dir.join("clanker.db"))
+        .context(Startup("cannot open ledger in data directory".into()))?;
     let presence = gateway::presence(
         &s.config.presence.status,
         &store

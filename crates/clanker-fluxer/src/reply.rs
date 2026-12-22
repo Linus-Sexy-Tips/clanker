@@ -141,6 +141,7 @@ impl Reply {
         }
         let parts = split(&text, 4000);
         let guild = self.msg["guild_id"].as_str();
+        let mut failed_edit = None;
         for (i, part) in parts.iter().enumerate() {
             if out.parts.get(i) == Some(part)
                 || out.ids.get(i).is_some_and(|id| out.deleted.contains(id))
@@ -179,6 +180,13 @@ impl Reply {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 result = send(part).await;
             }
+            if let Err(e) = &result
+                && e.downcast_ref::<Error>()
+                    .is_some_and(|e| e.1 == "CONTENT_BLOCKED")
+            {
+                result = send("_(Part of this reply was blocked by the server's content filter.)_")
+                    .await;
+            }
             let mid = match result {
                 Err(e)
                     if edit.is_some() && e.downcast_ref::<Error>().is_some_and(|e| e.0 == 404) =>
@@ -193,12 +201,11 @@ impl Reply {
                     out.deleted.insert(deleted);
                     continue;
                 }
-                Err(e)
-                    if e.downcast_ref::<Error>()
-                        .is_some_and(|e| e.1 == "CONTENT_BLOCKED") =>
-                {
-                    send("_(Part of this reply was blocked by the server's content filter.)_")
-                        .await?
+                Err(e) if edit.is_some() => {
+                    // Keep the old part and finish the tail. An incomplete answer
+                    // must not enter replay as if all edits had succeeded.
+                    failed_edit = Some(e);
+                    continue;
                 }
                 other => other?,
             };
@@ -228,6 +235,9 @@ impl Reply {
                     self.app.engine.notice(id.clone())
                 }
             }
+        }
+        if let Some(error) = failed_edit {
+            return Err(error);
         }
         Ok(out
             .ids

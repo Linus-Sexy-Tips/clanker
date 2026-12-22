@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use super::{BOT, OWNER, ROOM, State, Store, UserId, app, identity, message, settings};
+use clanker_core::{V, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+type Handler = Arc<dyn Fn(&str, &str, &V) -> (u16, V) + Send + Sync>;
+
+async fn mock(handler: Handler) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+
+    tokio::spawn(async move {
+        loop {
+            let (mut io, _) = listener.accept().await.unwrap();
+            let handler = handler.clone();
+
+            tokio::spawn(async move {
+                let mut bytes = vec![];
+                loop {
+                    let mut buf = [0; 65536];
+                    let n = io.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&bytes[..i]).to_ascii_lowercase();
+                        let size = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length: "))
+                            .unwrap_or("0")
+                            .trim()
+                            .parse::<usize>()
+                            .unwrap();
+                        if bytes.len() >= i + 4 + size {
+                            let line = String::from_utf8_lossy(&bytes[..i])
+                                .lines()
+                                .next()
+                                .unwrap()
+                                .to_owned();
+                            let body: V =
+                                serde_json::from_slice(&bytes[i + 4..]).unwrap_or(V::Null);
+                            let mut parts = line.split(' ');
+                            let (method, path) = (
+                                parts.next().unwrap().to_owned(),
+                                parts.next().unwrap().to_owned(),
+                            );
+
+                            let (status, reply) = handler(&method, &path, &body);
+                            if status == 0 {
+                                std::future::pending::<()>().await;
+                            }
+
+                            let reply = reply.to_string();
+                            let out = format!(
+                                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                                reply.len()
+                            );
+                            let _ = io.write_all(out.as_bytes()).await;
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    base
+}
+#[derive(Default)]
+struct Server {
+    device: V,
+    cross: V,
+    account: HashMap<String, V>,
+    fail_signing: bool,
+    fail_signatures: bool,
+    hide_keys: bool,
+}
+fn homeserver(st: Arc<Mutex<Server>>) -> Handler {
+    Arc::new(move |method, path, body| {
+        let mut s = st.lock().unwrap();
+        if path.contains("/whoami") {
+            return (200, json!({"user_id":BOT,"device_id":"CLANKER"}));
+        }
+        if path.contains("/versions") {
+            return (200, json!({"versions":["v1.13"]}));
+        }
+        if path.contains("/keys/upload") {
+            if body["device_keys"].is_object() {
+                s.device = body["device_keys"].clone()
+            }
+            return (200, json!({"one_time_key_counts":{"signed_curve25519":50}}));
+        }
+        if path.contains("/device_signing/upload") {
+            if s.fail_signing {
+                return (403, json!({"errcode":"M_UNKNOWN","error":"restarting"}));
+            }
+            s.cross = body.clone();
+            return (200, json!({}));
+        }
+        if path.contains("/signatures/upload") {
+            if s.fail_signatures {
+                return (403, json!({"errcode":"M_UNKNOWN","error":"restarting"}));
+            }
+            s.device = body[BOT]["CLANKER"].clone();
+            return (200, json!({"failures":{}}));
+        }
+        if path.contains("/keys/query") {
+            let mut r = json!({"device_keys":{(BOT):{}},"failures":{}});
+            if s.device.is_object() {
+                r["device_keys"][BOT]["CLANKER"] = s.device.clone()
+            }
+            if !s.hide_keys && s.cross.is_object() {
+                r["master_keys"] = json!({(BOT): s.cross["master_key"]});
+                r["self_signing_keys"] = json!({(BOT): s.cross["self_signing_key"]});
+                r["user_signing_keys"] = json!({(BOT): s.cross["user_signing_key"]});
+            }
+            return (200, r);
+        }
+        if let Some((_, key)) = path.split_once("/account_data/") {
+            if method == "PUT" {
+                s.account.insert(key.into(), body.clone());
+                return (200, json!({}));
+            }
+            return s.account.get(key).map_or(
+                (404, json!({"errcode":"M_NOT_FOUND","error":"none"})),
+                |v| (200, v.clone()),
+            );
+        }
+        (404, json!({"errcode":"M_NOT_FOUND","error":"none"}))
+    })
+}
+
+#[tokio::test]
+async fn resume_init_republishes_keys_and_requires_server_confirmation() {
+    let server = Arc::new(Mutex::new(Server {
+        fail_signing: true,
+        ..Default::default()
+    }));
+    let (_, mut m) = settings();
+    m.homeserver_url = mock(homeserver(server.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("matrix");
+    let open = |init| identity::open_with_credentials(&m, &data, init, "test".into(), "fixture");
+    assert!(open(true).await.is_err());
+    {
+        let mut s = server.lock().unwrap();
+        assert!(!s.cross.is_object());
+        s.fail_signing = false;
+        s.fail_signatures = true;
+    }
+    assert!(open(true).await.is_err());
+    let master = {
+        let mut s = server.lock().unwrap();
+        assert!(s.cross.is_object());
+        s.fail_signatures = false;
+        s.hide_keys = true;
+        s.cross["master_key"]["keys"].clone()
+    };
+    let error = open(true).await.err().unwrap();
+    assert!(error.to_string().contains("confirm published"));
+    assert!(open(false).await.is_err());
+    server.lock().unwrap().hide_keys = false;
+    drop(open(true).await.unwrap());
+    assert_eq!(server.lock().unwrap().cross["master_key"]["keys"], master);
+    drop(open(false).await.unwrap());
+}
+
+#[tokio::test]
+async fn sync_skips_new_joins_and_expired_requests_and_survives_failed_backfill()
+-> anyhow::Result<()> {
+    use clanker_core::{engine::Engine, now, provider::Providers};
+    use matrix_sdk::{
+        Client, SessionMeta, SessionTokens, authentication::matrix::MatrixSession,
+        ruma::api::MatrixVersion,
+    };
+    use tokio::{
+        task::JoinSet,
+        time::{Duration, timeout},
+    };
+
+    let (mut s, m) = settings();
+    let dir = tempfile::tempdir()?;
+    s.heartbeat = dir.path().join("heartbeat");
+    let db = State::open(&dir.path().join("state.db"), true)?;
+    db.bind(&m, "public")?;
+    db.advance("start", &[])?;
+    let old = now() - 40 * 86_400_000;
+    db.joined(ROOM, old - 1, None)?;
+
+    let (send, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    let base = mock(Arc::new(move |_,path,_|{
+        let member = |user:&str| json!({"type":"m.room.member","sender":user,"event_id":format!("$m{user}"),"origin_server_ts":now(),"state_key":user,"content":{"membership":"join"}});
+        let members = [member(BOT),member(OWNER),member("@third:example.org")];
+        let mut text = message("!clanker help").raw;
+        text["origin_server_ts"] = json!(now());
+        if path.contains("/v3/sync") {
+            let mut events = vec![];
+            let next = if path.contains("since=start") { "joined" }
+            else if path.contains("since=joined") { "failed" }
+            else if path.contains("since=failed") {
+                text["content"]["body"] = json!("a thread reply");
+                text["content"]["m.relates_to"] = json!({"rel_type":"m.thread","event_id":"$root","m.in_reply_to":{"event_id":"$missing"}});
+                events.push(text);
+                "done"
+            } else {
+                send.send(path.to_owned()).unwrap();
+                return (0,V::Null)
+            };
+            return (200,json!({"next_batch":next,"rooms":{"join":{(ROOM):{
+                "state":{"events":members},"timeline":{"limited":true,"prev_batch":next,"events":events}
+            }}}}))
+        }
+        if path.contains("/messages?") {
+            send.send(path.to_owned()).unwrap();
+            if path.contains("from=failed") {return (403,json!({"errcode":"M_FORBIDDEN","error":"no history"}))}
+            text["event_id"] = json!("$expired");
+            text["origin_server_ts"] = json!(old);
+            let mut fresh = text.clone();
+            fresh["event_id"] = json!("$recent");
+            fresh["origin_server_ts"] = json!(now());
+            return (200,json!({"start":"done","end":"failed","chunk":[fresh,text]}))
+        }
+        if path.contains("/event/") {
+            send.send(path.to_owned()).unwrap();
+            return (0,V::Null)
+        }
+        if path.contains("/members") {return (200,json!({"chunk":members}))}
+        if path.contains("/keys/upload") {return (200,json!({"one_time_key_counts":{"signed_curve25519":50}}))}
+        if path.contains("/keys/query") {return (200,json!({"device_keys":{}}))}
+        if path.contains("/state/") {return (404,json!({"errcode":"M_NOT_FOUND","error":"none"}))}
+        (200,json!({"event_id":"$sent"}))
+    })).await;
+    let client = Client::builder()
+        .homeserver_url(base)
+        .server_versions([MatrixVersion::V1_13])
+        .build()
+        .await?;
+    client
+        .restore_session(MatrixSession {
+            meta: SessionMeta {
+                user_id: UserId::parse(BOT)?,
+                device_id: "CLANKER".into(),
+            },
+            tokens: SessionTokens {
+                access_token: "test".into(),
+                refresh_token: None,
+            },
+        })
+        .await?;
+    let providers = Providers::with_secrets(&s.config, |_| Ok("fixture".into()))?;
+    let app = Arc::new(app::App {
+        engine: Engine::new(s, Store::open(":memory:")?, providers),
+        config: m,
+        db: Mutex::new(db),
+        client,
+        sends: Default::default(),
+    });
+    let mut tasks = JoinSet::new();
+    // The next sync must start before the missing parent times out.
+    timeout(Duration::from_secs(4), async {
+        tokio::select! {
+            r = app.clone().run(&mut tasks) => panic!("unexpected exit {r:?}"),
+            _ = async {
+                for from in ["from=failed","from=done"] {
+                    let request = paths.recv().await.unwrap();
+                    assert!(request.contains(from), "{request}");
+                }
+                let last = [paths.recv().await.unwrap(),paths.recv().await.unwrap()];
+                assert!(last.iter().any(|p|p.contains("since=done")));
+                assert!(last.iter().any(|p|p.contains("/event/")));
+            } => {}
+        }
+    })
+    .await?;
+    timeout(Duration::from_secs(7), async {
+        while let Some(t) = tasks.join_next().await {
+            t.unwrap();
+        }
+    })
+    .await?;
+    let db = app.db.lock().unwrap();
+    assert_eq!(db.token()?.as_deref(), Some("done"));
+    assert!(!db.claim("$recent", now(), 0, false)?);
+    assert!(db.claim("$expired", now(), 0, false)?);
+    Ok(())
+}

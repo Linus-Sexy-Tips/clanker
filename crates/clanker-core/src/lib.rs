@@ -87,12 +87,47 @@ pub fn configuration(error: anyhow::Error) -> anyhow::Error {
         Permanent(error.to_string()).into()
     }
 }
+/// Only explicitly labelled context may be logged. SDK, HTTP and I/O errors
+/// can contain server responses, credentials or paths.
+#[derive(Debug)]
+pub struct Startup(pub String);
+impl std::fmt::Display for Startup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+fn startup_report(error: &anyhow::Error) -> V {
+    let reason = error
+        .downcast_ref::<Permanent>()
+        .map(|e| e.0.as_str())
+        .or_else(|| error.downcast_ref::<Startup>().map(|e| e.0.as_str()))
+        .unwrap_or("unexpected runtime failure");
+    let mut report = json!({"level":"ERROR","message":"startup failed","reason":reason});
+    if let Some(io) = error
+        .chain()
+        .find_map(|e| e.downcast_ref::<std::io::Error>())
+    {
+        report["io_kind"] = json!(format!("{:?}", io.kind()));
+    }
+    report
+}
 pub fn startup_error(error: &anyhow::Error) -> std::process::ExitCode {
-    let permanent = error.downcast_ref::<Permanent>();
-    let reason = permanent.map_or("runtime or I/O error", |e| e.0.as_str());
-    eprintln!(
-        "{}",
-        json!({"level":"ERROR","message":"startup failed","reason":reason})
-    );
-    std::process::ExitCode::from(if permanent.is_some() { 78 } else { 70 })
+    eprintln!("{}", startup_report(error));
+    std::process::ExitCode::from(if error.is::<Permanent>() { 78 } else { 70 })
+}
+
+#[test]
+fn startup_reports_only_safe_context_and_io_kind() {
+    let err = anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "secret value",
+    ))
+    .context(Startup("cannot read TOKEN_FILE".into()));
+    let report = startup_report(&configuration(err));
+    assert_eq!(report["reason"], "cannot read TOKEN_FILE");
+    assert_eq!(report["io_kind"], "PermissionDenied");
+    assert!(!report.to_string().contains("secret value"));
+    let sdk = anyhow::anyhow!("secret value").context(Startup("Matrix verification failed".into()));
+    assert_eq!(startup_report(&sdk)["reason"], "Matrix verification failed");
+    assert!(!startup_report(&sdk).to_string().contains("secret value"));
 }

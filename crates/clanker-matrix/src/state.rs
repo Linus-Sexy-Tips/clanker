@@ -4,6 +4,8 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::path::Path;
 
+const CLAIM_SECONDS: i64 = 30 * 86400;
+
 pub struct State {
     db: Connection,
     _lock: std::fs::File,
@@ -40,6 +42,10 @@ impl State {
             db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE claims ADD COLUMN claimed_at INTEGER; UPDATE claims SET claimed_at=unixepoch(); COMMIT;")?;
         }
         db.execute_batch("CREATE INDEX IF NOT EXISTS claims_age ON claims(claimed_at);
+        CREATE TABLE IF NOT EXISTS pending_joins(room TEXT PRIMARY KEY);
+        CREATE TRIGGER IF NOT EXISTS new_room AFTER INSERT ON rooms BEGIN
+            INSERT OR IGNORE INTO pending_joins VALUES(NEW.room);
+        END;
         CREATE TABLE IF NOT EXISTS initializing(slot INTEGER PRIMARY KEY,account TEXT,device TEXT,origin TEXT,backup INTEGER,fingerprint TEXT);")?;
         Ok(Self { db, _lock: file })
     }
@@ -87,8 +93,8 @@ impl State {
     }
     pub fn prune(&self) -> Result<usize> {
         Ok(self.db.execute(
-            "DELETE FROM claims WHERE claimed_at<unixepoch()-2592000",
-            [],
+            "DELETE FROM claims WHERE claimed_at<unixepoch()-?",
+            [CLAIM_SECONDS],
         )?)
     }
     pub fn bind(&self, m: &Matrix, key: &str) -> Result<()> {
@@ -124,12 +130,28 @@ impl State {
             .db
             .query_row("SELECT next_batch FROM binding", [], |r| r.get(0))?)
     }
-    pub fn advance(&self, token: &str) -> Result<()> {
-        self.db
-            .execute("UPDATE binding SET next_batch=?", [token])?;
+    pub fn advance(&self, token: &str, joined: &[&str]) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("UPDATE binding SET next_batch=?", [token])?;
+        for room in joined {
+            tx.execute("DELETE FROM pending_joins WHERE room=?", [room])?;
+        }
+        tx.commit()?;
         Ok(())
     }
+    pub fn pending_join(&self, room: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_joins WHERE room=?)",
+            [room],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn earliest_request(boundary: i64) -> i64 {
+        boundary.max(clanker_core::now() - CLAIM_SECONDS * 1000)
+    }
     pub fn joined(&self, room: &str, ts: i64, peer: Option<&str>) -> Result<i64> {
+        // An invite can create the room before /sync reports the join.
+        // Keep it pending until that sync's checkpoint commits.
         self.db.execute(
             "INSERT INTO rooms VALUES(?,?,?) ON CONFLICT(room) DO UPDATE SET peer=excluded.peer, joined=min(joined,excluded.joined) WHERE excluded.peer IS NOT NULL",
             params![room, ts, peer],
@@ -148,6 +170,8 @@ impl State {
             .flatten())
     }
     pub fn left(&self, room: &str) -> Result<()> {
+        self.db
+            .execute("DELETE FROM pending_joins WHERE room=?", [room])?;
         self.db.execute("DELETE FROM rooms WHERE room=?", [room])?;
         self.db
             .execute("DELETE FROM threads WHERE room=?", [room])?;

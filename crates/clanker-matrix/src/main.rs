@@ -10,7 +10,8 @@ mod reply;
 mod state;
 #[cfg(test)]
 mod tests;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use clanker_core::Startup;
 use clanker_core::{engine::Engine, provider::Providers, store::Store};
 use std::{
     path::{Path, PathBuf},
@@ -33,7 +34,8 @@ async fn run(args: &[String]) -> Result<()> {
         std::env::var("CLANKER_CONFIG").unwrap_or_else(|_| "/config/clanker-matrix.toml".into()),
     );
     let (s, m) = config::parse(
-        &std::fs::read_to_string(&path)?,
+        &std::fs::read_to_string(&path)
+            .context(Startup("cannot read configuration file".into()))?,
         path.parent().unwrap_or(Path::new(".")),
     )
     .map_err(clanker_core::configuration)?;
@@ -42,15 +44,18 @@ async fn run(args: &[String]) -> Result<()> {
     if mode == "init" {
         return Ok(());
     }
-    let store = Store::open(data.join("clanker.db"))?;
+    let store = Store::open(data.join("clanker.db"))
+        .context(Startup("cannot open ledger in data directory".into()))?;
     if mode == "verify" {
         let target = args.get(1).unwrap_or(&m.owner);
         let p = store.policy(&s.config)?;
         ensure!(
             !p.blocked.contains(target) && (target == &m.owner || p.admins.contains(target)),
-            "verification requires an operator"
+            clanker_core::Permanent("verification requires an operator".into())
         );
-        return identity::verify(&client, target).await;
+        return identity::verify(&client, target)
+            .await
+            .map_err(|e| identity::context(e, "Matrix verification failed"));
     }
     clanker_core::logging(&s.config.log.level);
     let providers = Providers::load(&s.config).map_err(clanker_core::configuration)?;

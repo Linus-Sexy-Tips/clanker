@@ -14,7 +14,7 @@ pub fn session(root: &str) -> String {
         &hex::encode(Sha256::digest(format!("clanker:{root}")))[..24]
     )
 }
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Chain {
     pub messages: Vec<V>,
     pub ids: Vec<String>,
@@ -23,15 +23,30 @@ pub struct Chain {
     pub images: usize,
     pub session: String,
     pub replayed: bool,
-    pub created: Option<Instant>,
+    pub created: Instant,
     pub search_urls: Vec<String>,
     pub anchor: Option<String>,
+}
+impl Default for Chain {
+    fn default() -> Self {
+        Self {
+            created: Instant::now(),
+            messages: vec![],
+            ids: vec![],
+            authors: vec![],
+            tokens: 0,
+            images: 0,
+            session: String::new(),
+            replayed: false,
+            search_urls: vec![],
+            anchor: None,
+        }
+    }
 }
 struct Entry {
     chain: Arc<Chain>,
     answers: Vec<String>,
     fingerprint: String,
-    created: Instant,
     last: Instant,
     bytes: usize,
 }
@@ -66,7 +81,7 @@ impl Replay {
         self.changed.retain(|_, t| t.elapsed().as_secs() < 3600);
         let ttl = Duration::from_secs(c.replay_ttl_seconds as u64);
         self.items.retain(|e| {
-            if e.last.elapsed() >= ttl || e.created.elapsed() >= ttl * 4 {
+            if e.last.elapsed() >= ttl || e.chain.created.elapsed() >= ttl * 4 {
                 self.bytes -= e.bytes;
                 false
             } else {
@@ -89,12 +104,13 @@ impl Replay {
     pub fn put(&mut self, c: &Cache, mut chain: Chain, answers: Vec<String>, fingerprint: String) {
         if c.replay_ttl_seconds == 0
             || answers.is_empty()
-            || self.overflow.is_some_and(|t| t.elapsed().as_secs() < 3600)
+            || chain.created.elapsed() >= Duration::from_secs(c.replay_ttl_seconds as u64) * 4
+            || self.overflow.is_some_and(|t| t >= chain.created)
             || chain
                 .ids
                 .iter()
                 .chain(&answers)
-                .any(|id| self.changed.contains_key(id))
+                .any(|id| self.changed.get(id).is_some_and(|t| *t >= chain.created))
         {
             return;
         }
@@ -112,17 +128,12 @@ impl Replay {
         chain.ids.extend(answers.clone());
         chain.replayed = true;
         let now = Instant::now();
-        let created = *chain.created.get_or_insert(now);
-        if created.elapsed() >= Duration::from_secs(c.replay_ttl_seconds as u64) * 4 {
-            return;
-        }
         self.bytes += bytes;
         self.items.push_back(Entry {
             chain: Arc::new(chain),
             answers,
             fingerprint,
             bytes,
-            created,
             last: now,
         })
     }

@@ -135,7 +135,26 @@ impl Message {
                 .decode_utf8()
                 .is_ok_and(|s| s == bot)
         });
-        if !(dm || reply || known || command.is_some() || explicit || exact || pill.is_some()) {
+        static MARKDOWN: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^\[[^\]\n]*\]\(https://matrix\.to/#/([^) ?]+)(?:\?[^)\n]*)?\)").unwrap()
+        });
+        let markdown = MARKDOWN
+            .captures(text)
+            .filter(|c| {
+                percent_decode_str(&c[1])
+                    .decode_utf8()
+                    .is_ok_and(|s| s == bot)
+            })
+            .map(|c| text[c.get(0).unwrap().end()..].trim_start_matches([':', ',', '.', '!', '?']));
+        if !(dm
+            || reply
+            || known
+            || command.is_some()
+            || explicit
+            || exact
+            || pill.is_some()
+            || markdown.is_some())
+        {
             return None;
         }
         let label = pill.as_ref().map(|c| {
@@ -160,6 +179,7 @@ impl Message {
                 })
         });
         let stripped = command
+            .or(markdown)
             .or_else(|| text.strip_prefix(bot).filter(|_| exact))
             .or(mention)
             .unwrap_or(text)

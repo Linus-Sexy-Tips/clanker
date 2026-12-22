@@ -12,8 +12,8 @@ impl Billing for Ledger {
         self.1
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(300))
     }
-    fn allowed(&self) -> bool {
-        true
+    fn stop_reason(&self) -> Option<&'static str> {
+        None
     }
     fn record(&self, _: &str, _: Usage, cost: Option<i64>) {
         self.0.lock().unwrap().push(cost)
@@ -448,7 +448,29 @@ async fn history_failure_never_blames_provider() {
     for _ in 0..3 {
         assert!(engine.run(&p, turn()).await.is_err());
     }
-    assert!(p.dms.lock().unwrap().is_empty() && p.replies.lock().unwrap().is_empty());
+    assert!(p.dms.lock().unwrap().is_empty());
+    assert_eq!(*p.notices.lock().unwrap(), [true; 3]);
+    assert!(
+        p.replies
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.starts_with("Sorry, something went wrong"))
+    );
+}
+#[tokio::test]
+async fn shutdown_does_not_report_a_spend_limit() {
+    let engine = crate::engine::Engine::new(
+        settings(),
+        crate::store::Store::open(":memory:").unwrap(),
+        client("unused".into(), "anthropic"),
+    );
+    engine.shutdown();
+    let p = PlatformProbe::default();
+    engine.run(&p, turn()).await.unwrap();
+    let replies = p.replies.lock().unwrap();
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].contains("shutting down") && !replies[0].contains("limit"));
 }
 #[test]
 fn repeated_function_names_and_unknown_stop() {
@@ -532,4 +554,20 @@ async fn empty_search_reports_specific_tool_error() {
         .await;
     assert!(matches!(result, Outcome::Answer(_, true)));
     assert!(job.await.unwrap()[2].contains("No matching search results."));
+}
+
+#[tokio::test]
+async fn missing_exa_cost_remains_unknown() {
+    for path in ["search", "contents"] {
+        let (url, job) = http::serve(vec![(
+            200,
+            json!({"results":[{"url":"https://example.org/"}]}).to_string(),
+        )])
+        .await;
+        let (_, cost) = exa::post(&crate::http().unwrap(), &url, "test", path, &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(cost, None);
+        job.await.unwrap();
+    }
 }

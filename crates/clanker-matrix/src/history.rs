@@ -83,12 +83,13 @@ impl Reply {
     pub async fn build(&self, t: &Tier, replay: bool) -> Result<Option<Chain>> {
         let engine = &self.app.engine;
         let c = &engine.settings.config;
+        // Count invalidations that arrive while history is being fetched.
+        let mut chain = Chain::default();
         let limit = c.context.max_messages;
         let history = self.parents(limit).await?;
         if history.len() > limit {
             return Ok(None);
         }
-        let mut chain = Chain::default();
         let mut add = vec![];
         for m in history {
             if !m.regular()

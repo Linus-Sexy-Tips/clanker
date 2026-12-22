@@ -36,3 +36,42 @@ fn heartbeat_and_missing_state() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("missing Matrix store"));
     assert!(!dir.path().join("matrix").exists());
 }
+
+#[test]
+fn startup_identifies_missing_config_and_secret_without_printing_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_clanker-matrix"));
+    cmd.env_clear().env("CLANKER_CONFIG", &config).arg("init");
+    let check = |cmd: &mut Command, reason: &str, kind: Option<&str>| {
+        let output = cmd.output().unwrap();
+        assert!(!output.status.success());
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(!text.contains("sensitive"));
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["reason"], reason);
+        assert_eq!(report["io_kind"].as_str(), kind);
+    };
+    check(&mut cmd, "cannot read configuration file", Some("NotFound"));
+    fs::write(
+        &config,
+        include_str!("../../../clanker-matrix.example.toml")
+            .replace("/data", config.to_str().unwrap()),
+    )
+    .unwrap();
+    check(&mut cmd, "missing MATRIX_ACCESS_TOKEN", None);
+    cmd.env("MATRIX_ACCESS_TOKEN", "sensitive")
+        .env("MATRIX_STORE_PASSPHRASE_FILE", dir.path().join("sensitive"));
+    check(
+        &mut cmd,
+        "cannot read MATRIX_STORE_PASSPHRASE_FILE",
+        Some("NotFound"),
+    );
+    cmd.env_remove("MATRIX_STORE_PASSPHRASE_FILE")
+        .env("MATRIX_STORE_PASSPHRASE", "sensitive");
+    check(
+        &mut cmd,
+        "cannot create Matrix data directory",
+        Some("NotADirectory"),
+    );
+}

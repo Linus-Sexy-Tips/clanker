@@ -45,8 +45,6 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          cache-from: type=gha,scope=${{ matrix.image }}-${{ runner.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ runner.arch }}
           labels: |
             org.opencontainers.image.version=${{ github.ref_name }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -149,7 +147,7 @@ jobs:
         run: |
           tag=$GITHUB_REF_NAME
           prerelease=false
-          if [[ $tag =~ -(alpha|beta|rc) ]]; then prerelease=true; fi
+          if [[ $tag == *-* ]]; then prerelease=true; fi
           for name in clanker clanker-matrix; do
             test -s "$name.spdx.json"
             ref=$(cat "$name.digest")

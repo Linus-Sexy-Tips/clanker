@@ -239,13 +239,14 @@ impl Reply {
     pub async fn build(&self, t: &Tier, replay: bool) -> Result<Option<Chain>> {
         let app = &self.app;
         let c = &app.engine.settings.config;
+        // Count invalidations that arrive while history is being fetched.
+        let mut chain = Chain::default();
         let limit = c.context.max_messages;
         let mut list = self.parents(limit).await?;
         if self.batch && list.len() > limit + 1 {
             return Ok(None);
         }
         let mut seen = HashSet::new();
-        let mut chain = Chain::default();
         let mut items = vec![];
         let mut anchor = replay;
         let mut i = 0;

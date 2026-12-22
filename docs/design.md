@@ -14,7 +14,7 @@ User and bot-role mentions, replies to the bot, and messages in its threads can 
 
 ## Matrix
 
-Classic client-server v3 sync drives the bot. A successful sync updates the heartbeat even if there are no events. The first sync establishes room boundaries and skips old messages. Subsequent syncs resume from the saved token. Each sync requests 100 timeline events per room. Limited timelines backfill up to ten pages of 100 events and log a warning at the limit. The bot ignores its own events, notices, reactions, edits, and redactions as requests. Edits and redactions invalidate cached turns.
+Classic client-server v3 sync drives the bot. A successful sync updates the heartbeat even if there are no events. The first sync establishes room boundaries and skips old messages. Subsequent syncs resume from the saved token. Each sync requests 100 timeline events per room. For rooms joined at the previous checkpoint, limited timelines backfill up to ten pages of 100 events within 15 seconds. If backfill fails or reaches a limit, the bot logs a warning and continues with the events it received. The bot ignores its own events, notices, reactions, edits, and redactions as requests. Edits and redactions invalidate cached turns.
 
 A request starts with an explicit mention, an exact bot MXID or Matrix pill, a direct reply to the bot, or the configured prefix. DMs and threads Clanker started also accept unaddressed follow-ups. The bot records its thread roots per room. A thread fallback reply points to a previous event for older clients and does not count as a direct reply.
 
@@ -56,6 +56,6 @@ With limits enabled, zero blocks spending. Calls already in progress can exceed 
 
 The Fluxer ledger accepts the existing SQLite schema at user version 4. Both instances keep access overrides and owner settings in their own ledger. Matrix stores account and device binding, a public key fingerprint, room boundaries, DM peers, thread roots, sync progress, and event claims in a separate state database.
 
-The bot commits a unique event claim before paid work. The bot retains claims for 30 days to suppress duplicate delivery. A crash can lose queued work or an unfinished answer. The bot does not automatically retry those turns after restart.
+The bot commits a unique event claim before paid work. The bot retains claims for 30 days and ignores requests older than that window or the room’s join boundary. A crash can lose queued work or an unfinished answer. The bot does not automatically retry those turns after restart.
 
 The SDK protects private data in its SQLite stores with a passphrase. The ledger and Matrix state database do not use whole-file encryption. Protect the host volume and its backups. Matrix secret storage holds encrypted cross-signing secrets. Server-side room-key backup is a separate opt-in at initialization.

@@ -17,6 +17,7 @@ url.workspace = true
 clanker-core = { path = "../clanker-core" }
 matrix-sdk = { version = "=0.21.0", default-features = false, features = ["e2e-encryption","bundled-sqlite","rustls-aws-lc-rs"] }
 matrix-sdk-crypto = "=0.21.0"
+matrix-sdk-sqlite = { version = "=0.21.0", default-features = false, features = ["crypto-store"] }
 jiff.workspace = true
 rusqlite = { version = "0.43", features = ["bundled"] }
 toml = "1"

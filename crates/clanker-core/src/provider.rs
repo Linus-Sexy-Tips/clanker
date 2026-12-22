@@ -30,7 +30,7 @@ pub struct Frame {
     pub status: String,
 }
 pub trait Billing {
-    fn allowed(&self) -> bool;
+    fn stop_reason(&self) -> Option<&'static str>;
     fn deadline(&self) -> Instant {
         Instant::now() + Duration::from_secs(3600)
     }
@@ -171,8 +171,8 @@ impl Providers {
                 if Instant::now() >= deadline {
                     return Outcome::Failed;
                 }
-                if !bill.allowed() {
-                    return stopped(&mut web, &text);
+                if let Some(reason) = bill.stop_reason() {
+                    return incomplete(&mut web, &text, reason);
                 }
                 let r = timeout_at(
                     header_deadline(deadline, Instant::now()),
@@ -338,8 +338,8 @@ impl Providers {
                             if Instant::now() >= deadline {
                                 return Outcome::Failed;
                             }
-                            if !bill.allowed() {
-                                return stopped(&mut web, &text);
+                            if let Some(reason) = bill.stop_reason() {
+                                return incomplete(&mut web, &text, reason);
                             }
                             used = true;
                             tx.send_replace(Frame {
@@ -426,9 +426,6 @@ impl Providers {
             "I stopped here: this needed more web lookups than I can do in one answer.",
         )
     }
-}
-fn stopped(web: &mut Web, text: &str) -> Outcome {
-    incomplete(web, text, "I stopped here: the spending limit was reached.")
 }
 fn incomplete(web: &mut Web, text: &str, note: &str) -> Outcome {
     if text.trim().is_empty() {

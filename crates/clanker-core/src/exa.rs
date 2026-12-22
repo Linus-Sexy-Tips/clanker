@@ -28,14 +28,6 @@ fn path(s: &str) -> String {
 }
 pub fn valid(raw: &str, allowed: &[String], blocked: &[String]) -> Option<String> {
     let u = Url::parse(raw.trim()).ok()?;
-    // A second decoding could change the path seen by the origin.
-    if percent_decode_str(u.path())
-        .decode_utf8()
-        .ok()?
-        .contains('%')
-    {
-        return None;
-    }
     let host = u.domain()?.trim_end_matches('.');
     if !matches!(u.scheme(), "http" | "https")
         || !u.username().is_empty()
@@ -48,7 +40,7 @@ pub fn valid(raw: &str, allowed: &[String], blocked: &[String]) -> Option<String
     {
         return None;
     }
-    let matches = |rule: &String| {
+    let matches = |rule: &str, deny: bool| {
         let raw = rule
             .trim()
             .split_once("://")
@@ -58,11 +50,26 @@ pub fn valid(raw: &str, allowed: &[String], blocked: &[String]) -> Option<String
             return false;
         };
         let domain = r.domain().unwrap_or("").trim_end_matches('.');
-        let (a, b) = (path(u.path()), path(r.path()));
-        (host == domain || host.ends_with(&format!(".{domain}")))
-            && (b.is_empty() || a == b || a.starts_with(&format!("{b}/")))
+        if host != domain && !host.ends_with(&format!(".{domain}")) {
+            return false;
+        }
+        let b = path(r.path());
+        if b.is_empty() {
+            return true;
+        }
+        // Ambiguous paths cannot satisfy an allow rule or bypass a deny rule.
+        if !percent_decode_str(u.path())
+            .decode_utf8()
+            .is_ok_and(|p| !p.contains('%'))
+        {
+            return deny;
+        }
+        let a = path(u.path());
+        a == b || a.starts_with(&format!("{b}/"))
     };
-    if (!allowed.is_empty() && !allowed.iter().any(matches)) || blocked.iter().any(matches) {
+    if (!allowed.is_empty() && !allowed.iter().any(|r| matches(r, false)))
+        || blocked.iter().any(|r| matches(r, true))
+    {
         None
     } else {
         Some(u.into())

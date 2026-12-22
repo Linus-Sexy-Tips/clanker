@@ -469,6 +469,7 @@ dependencies = [
  "jiff",
  "matrix-sdk",
  "matrix-sdk-crypto",
+ "matrix-sdk-sqlite",
  "percent-encoding",
  "pulldown-cmark",
  "regex",

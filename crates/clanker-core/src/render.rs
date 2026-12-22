@@ -261,14 +261,19 @@ impl Sources {
     }
     pub fn with_note(&mut self, text: &str, note: &str) -> String {
         static MARK: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?s)\x60{3}.*?(?:\x60{3}|$)|\x60[^\x60\n]*\x60|\[(\d+)\]").unwrap()
+            Regex::new(r"\x60{3}[^\n]*?\x60{3}|\x60[^\x60\n]*\x60|\[(\d+)\]").unwrap()
         });
         let mut body = String::new();
         let mut last = 0;
+        let mut spans = fences(text).into_iter().peekable();
         for m in MARK.captures_iter(text) {
             let whole = m.get(0).unwrap();
             let start = whole.start();
-            if m.get(1).is_none()
+            while spans.peek().is_some_and(|f| f.end <= start) {
+                spans.next();
+            }
+            if spans.peek().is_some_and(|f| f.start <= start)
+                || m.get(1).is_none()
                 || text[whole.end()..].starts_with('(')
                 || text[..start].ends_with(|c: char| c.is_alphanumeric() || c == '_')
             {

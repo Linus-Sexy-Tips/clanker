@@ -366,6 +366,27 @@ async fn bot_edit_echo_does_not_evict_but_delete_does() {
     assert!(a.engine.replay.lock().unwrap().get(c, "11", "x").is_none());
 }
 #[tokio::test]
+async fn thread_creation_update_allows_fresh_followup_history() {
+    let a = app("http://127.0.0.1:1");
+    let mut tasks = tokio::task::JoinSet::new();
+    let c = &a.engine.settings.config.cache;
+    let chain = || clanker_core::replay::Chain {
+        ids: vec!["11".into(), "12".into()],
+        ..Default::default()
+    };
+    let stale = chain();
+    a.dispatch(
+        "MESSAGE_UPDATE",
+        &json!({"id":"11","flags":32,"author":{"id":"1"}}),
+        &mut tasks,
+    );
+    let mut replay = a.engine.replay.lock().unwrap();
+    replay.put(c, stale, vec!["13".into()], "fp".into());
+    assert!(replay.get(c, "13", "fp").is_none());
+    replay.put(c, chain(), vec!["14".into()], "fp".into());
+    assert!(replay.get(c, "14", "fp").is_some());
+}
+#[tokio::test]
 async fn chatter_skips_locked_ledger() {
     let a = app("http://127.0.0.1:1");
     let guard = a.engine.store.lock().unwrap();
@@ -374,4 +395,31 @@ async fn chatter_skips_locked_ledger() {
     assert!(tasks.is_empty());
     drop(guard);
     assert!(a.engine.due("user:1".into(), 60));
+}
+
+#[tokio::test]
+async fn failed_edit_still_delivers_later_edits_and_new_parts() {
+    let (base, http) = http::serve(vec![
+        (200, json!({"id":"20"}).to_string()),
+        (200, json!({"id":"21"}).to_string()),
+        (502, "{}".into()),
+        (502, "{}".into()),
+        (200, "{}".into()),
+        (200, json!({"id":"22"}).to_string()),
+    ])
+    .await;
+    let reply = Reply::new(
+        app(&base),
+        json!({"id":"1","channel_id":"8"}),
+        None,
+        false,
+        false,
+    );
+    reply.finish(&"a".repeat(4500), false).await.unwrap();
+    assert!(reply.finish(&"b".repeat(9000), false).await.is_err());
+    let req = http.await.unwrap();
+    assert_eq!(req[2], req[3]);
+    assert!(req[4].starts_with("PATCH /v1/channels/8/messages/21"));
+    assert!(req[5].starts_with("POST /v1/channels/8/messages "));
+    assert_eq!(http::body(&req[5])["content"], "b".repeat(1000));
 }

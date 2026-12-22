@@ -53,7 +53,11 @@ pub fn power(level: UserPowerLevel, min: i64) -> bool {
     }
 }
 pub async fn fetch(room: &Room, id: &str) -> Result<Message> {
-    let event = room.event(&EventId::parse(id)?, None).await?;
+    let event = tokio::time::timeout(
+        Duration::from_secs(5),
+        room.event(&EventId::parse(id)?, None),
+    )
+    .await??;
     let m = Message::read(&event)?;
     ensure!(
         m.id() == id
@@ -65,6 +69,15 @@ pub async fn fetch(room: &Room, id: &str) -> Result<Message> {
     Ok(m)
 }
 impl App {
+    fn known_thread(&self, id: &str, msg: &Message) -> Result<bool> {
+        let Some(root) = msg.thread() else {
+            return Ok(false);
+        };
+        self.db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .known(id, root)
+    }
     pub fn policy(&self) -> Result<Policy> {
         self.engine
             .store
@@ -242,14 +255,7 @@ impl App {
             return Ok(None);
         }
         let user = msg.sender().to_owned();
-        let known = if let Some(root) = msg.thread() {
-            self.db
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .known(id, root)?
-        } else {
-            false
-        };
+        let known = self.known_thread(id, &msg)?;
         let direct = self
             .db
             .lock()
@@ -393,10 +399,12 @@ impl App {
         room: &Room,
         prev: Option<&str>,
         since: &str,
-    ) -> Result<Vec<matrix_sdk::deserialized_responses::TimelineEvent>> {
-        let mut from = prev
-            .ok_or_else(|| anyhow::anyhow!("missing pagination token"))?
-            .to_owned();
+    ) -> Vec<matrix_sdk::deserialized_responses::TimelineEvent> {
+        let Some(mut from) = prev.map(str::to_owned) else {
+            tracing::warn!(kind = "sync_gap", "missing backfill pagination token");
+            return vec![];
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut history = vec![];
         for page_number in 1..=10 {
             if from == since {
@@ -405,7 +413,15 @@ impl App {
             let mut options = MessagesOptions::backward().from(from.as_str());
             options.limit = 100u32.into();
             options.to = Some(since.into());
-            let page = room.messages(options).await?;
+            let Ok(Ok(page)) = tokio::time::timeout_at(deadline, room.messages(options)).await
+            else {
+                tracing::warn!(
+                    kind = "sync_gap",
+                    page = page_number,
+                    "backfill failed, continuing with available events"
+                );
+                break;
+            };
             history.extend(page.chunk);
             let Some(end) = page.end else {
                 break;
@@ -421,7 +437,7 @@ impl App {
             from = end;
         }
         history.reverse();
-        Ok(history)
+        history
     }
     fn queue(self: &Arc<Self>, tasks: &mut JoinSet<()>) -> mpsc::Sender<Job> {
         let (tx, rx) = mpsc::channel(64);
@@ -487,35 +503,40 @@ impl App {
                     });
                 }
             }
-            for room in self.client.joined_rooms() {
+            let mut new_rooms = Vec::new();
+            let joined_rooms = self.client.joined_rooms();
+            for room in &joined_rooms {
                 let id = room.room_id();
                 let update = res.rooms.joined.get(id);
                 if !first && update.is_none() {
                     continue;
                 }
-                let boundary = self
-                    .db
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .joined(id.as_str(), since, None)?;
-                if !self.retain_room(&room).await.unwrap_or(false) {
+                let (boundary, pending) = {
+                    let db = self
+                        .db
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (
+                        db.joined(id.as_str(), since, None)?,
+                        db.pending_join(id.as_str())?,
+                    )
+                };
+                if pending && update.is_some() {
+                    new_rooms.push(id.as_str());
+                }
+                if !self.retain_room(room).await.unwrap_or(false) {
                     continue;
                 }
                 let Some(update) = update else { continue };
-                let gap = if update.timeline.limited
+                let gap = if !pending
+                    && update.timeline.limited
                     && let Some(since) = token.as_deref()
                 {
-                    Self::gap(&room, update.timeline.prev_batch.as_deref(), since)
-                        .await
-                        .inspect_err(|_| {
-                            tracing::warn!(
-                                kind = "sync_gap",
-                                "backfill failed before sync checkpoint"
-                            )
-                        })?
+                    Self::gap(room, update.timeline.prev_batch.as_deref(), since).await
                 } else {
                     vec![]
                 };
+                let earliest = State::earliest_request(boundary);
                 for event in gap.iter().chain(&update.timeline.events) {
                     let Ok(msg) = Message::read(event) else {
                         continue;
@@ -536,7 +557,7 @@ impl App {
                             .claim(msg.id(), msg.time(), boundary, true)?;
                         continue;
                     }
-                    if msg.time() < boundary || msg.sender() == self.config.user_id {
+                    if msg.time() < earliest || msg.sender() == self.config.user_id {
                         continue;
                     }
                     let encrypted = msg.raw["type"] == "m.room.encrypted";
@@ -555,10 +576,10 @@ impl App {
                                 None,
                             )
                             .is_none()
-                        && msg.thread().is_none()
+                        && !self.known_thread(id.as_str(), &msg)?
                         && !room.is_direct().await?;
                     if encrypted || strict || parent_lookup {
-                        let Ok(Some(dm)) = self.access(&room, msg.sender()).await else {
+                        let Ok(Some(dm)) = self.access(room, msg.sender()).await else {
                             continue;
                         };
                         let Ok(permit) = waits.clone().try_acquire_owned() else {
@@ -603,7 +624,7 @@ impl App {
                         });
                         continue;
                     }
-                    match self.prepare(&room, msg, boundary).await {
+                    match self.prepare(room, msg, boundary).await {
                         Ok(Some(job)) if job.immediate() => {
                             let app = self.clone();
                             tasks.spawn(async move {
@@ -627,7 +648,7 @@ impl App {
             self.db
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .advance(&res.next_batch)?;
+                .advance(&res.next_batch, &new_rooms)?;
             token = Some(res.next_batch);
         }
     }

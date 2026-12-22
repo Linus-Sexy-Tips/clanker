@@ -92,8 +92,15 @@ impl Billing for Account<'_> {
     fn deadline(&self) -> tokio::time::Instant {
         self.deadline
     }
-    fn allowed(&self) -> bool {
-        !self.engine.stopping.load(Relaxed) && matches!(self.check(), Ok(None))
+    fn stop_reason(&self) -> Option<&'static str> {
+        if self.engine.stopping.load(Relaxed) {
+            return Some("I'm shutting down. Please try again in a minute.");
+        }
+        match self.check() {
+            Ok(None) => None,
+            Ok(Some(_)) => Some("I stopped here: the spending limit was reached."),
+            Err(_) => Some("I couldn't check the spending limit. Please try again later."),
+        }
     }
     fn record(&self, provider: &str, mut usage: Usage, cost: Option<i64>) {
         let s = &self.engine.settings;
@@ -466,6 +473,7 @@ impl Engine {
         match result {
             Err(error) => {
                 tracing::warn!(kind = "history", "platform history unavailable");
+                let _ = p.finish("Sorry, something went wrong while I was answering. Please try again in a few minutes.", true).await;
                 return Err(error);
             }
             Ok((Outcome::Notice(text), _)) => {
@@ -541,18 +549,19 @@ mod tests {
             };
             bill.record("exa", Usage::default(), Some(125));
             for _ in 0..2 {
-                bill.record("neuralwatt", Usage::default(), None)
+                bill.record("neuralwatt", Usage::default(), None);
+                bill.record("exa", Usage::default(), None);
             }
             assert_eq!(
                 bill.alerts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .len(),
-                1
+                2
             );
-            assert!(bill.allowed());
+            assert!(bill.stop_reason().is_none());
             engine.shutdown();
-            assert!(!bill.allowed());
+            assert!(bill.stop_reason().unwrap().contains("shutting down"));
             assert_eq!(
                 engine
                     .store
@@ -618,7 +627,7 @@ mod tests {
             },
             Some(980),
         );
-        assert!(!bill.allowed());
+        assert!(bill.stop_reason().unwrap().contains("limit was reached"));
         let db = engine
             .store
             .lock()

@@ -266,7 +266,7 @@ fn replay_exact_append_invalidation_and_lifetime() {
     r.put(
         &c,
         Chain {
-            created: Some(Instant::now() - Duration::from_secs(1201)),
+            created: Instant::now() - Duration::from_secs(1201),
             ..ch
         },
         vec!["5".into()],
@@ -396,16 +396,12 @@ fn late_cache_put_does_not_revive_deleted_input_or_output() {
     let c = Cache::default();
     for id in ["question", "answer"] {
         let mut r = Replay::default();
+        let in_flight = Chain {
+            ids: vec!["question".into()],
+            ..Default::default()
+        };
         r.invalidate(id);
-        r.put(
-            &c,
-            Chain {
-                ids: vec!["question".into()],
-                ..Default::default()
-            },
-            vec!["answer".into()],
-            "fp".into(),
-        );
+        r.put(&c, in_flight, vec!["answer".into()], "fp".into());
         assert!(r.get(&c, "answer", "fp").is_none());
     }
 }
@@ -526,4 +522,27 @@ fn shared_burst_window_and_image_limits() {
         &json!(1),
         0
     ));
+}
+
+#[test]
+fn ambiguous_paths_only_matter_for_applicable_path_rules() {
+    for url in [
+        "https://a.example/docs/100%25",
+        "https://a.example/docs/caf%E9",
+    ] {
+        assert!(valid(url, &[], &[]).is_some());
+        assert!(valid(url, &["a.example".into()], &["b.example/private".into()]).is_some());
+        assert!(valid(url, &["a.example/docs".into()], &[]).is_none());
+        assert!(valid(url, &[], &["a.example/private".into()]).is_none());
+    }
+}
+
+#[test]
+fn nested_shorter_fence_does_not_end_citation_protection() {
+    let mut sources = Sources::default();
+    sources.add("https://one.example/", "One");
+    sources.add("https://two.example/", "Two");
+    let code = "\x60\x60\x60\x60md\n\x60\x60\x60\n[1]\n\x60\x60\x60\n\x60\x60\x60\x60";
+    let text = sources.finish(&format!("[2]\n{code}\n[1]"));
+    assert!(text.starts_with(&format!("[1]\n{code}\n[2]")));
 }
