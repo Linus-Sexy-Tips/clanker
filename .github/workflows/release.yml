@@ -45,6 +45,11 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ runner.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ runner.arch }}
+          labels: |
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ github.sha }}
           file: ${{ matrix.image == 'clanker' && 'Containerfile' || 'Containerfile.matrix' }}
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=ghcr.io/linus-sexy-tips/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
@@ -91,7 +96,9 @@ jobs:
       - id: index
         run: |
           version=${GITHUB_REF_NAME#v}
-          docker buildx imagetools create -t "$IMAGE:$version" -t "$IMAGE:${version%.*}" \
+          tags=(-t "$IMAGE:$version")
+          if [[ $version != *-* ]]; then tags+=(-t "$IMAGE:${version%.*}"); fi
+          docker buildx imagetools create "${tags[@]}" \
             --metadata-file index.json "$IMAGE@$(cat amd64)" "$IMAGE@$(cat arm64)"
           digest=$(jq -er '."containerimage.descriptor".digest' index.json)
           [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -116,7 +123,7 @@ jobs:
       - run: |
           cosign verify "$(cat "$NAME.digest")" --certificate-identity "$IDENTITY" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
-          test -s "$NAME.spdx.json"
+          jq -e '[.packages[].externalRefs[]? | select(.referenceType=="purl") | .referenceLocator | select(startswith("pkg:cargo/"))] | (length > 50 and any(startswith("pkg:cargo/tokio@")) and any(startswith("pkg:cargo/clanker-core@")))' "$NAME.spdx.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.image }}
@@ -141,6 +148,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           tag=$GITHUB_REF_NAME
+          prerelease=false
+          if [[ $tag =~ -(alpha|beta|rc) ]]; then prerelease=true; fi
           for name in clanker clanker-matrix; do
             test -s "$name.spdx.json"
             ref=$(cat "$name.digest")
@@ -158,8 +167,8 @@ jobs:
           done
           gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$tag" --jq .body >>notes.md
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release edit "$tag" --notes-file notes.md
+            gh release edit "$tag" --prerelease="$prerelease" --notes-file notes.md
             gh release upload "$tag" *.spdx.json --clobber
           else
-            gh release create "$tag" *.spdx.json --verify-tag --title "$tag" --notes-file notes.md
+            gh release create "$tag" *.spdx.json --verify-tag --title "$tag" --prerelease="$prerelease" --notes-file notes.md
           fi

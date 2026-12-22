@@ -31,6 +31,9 @@
 				"rust",
 				"docker.io/library/rust"
 			],
+			"matchDatasources": [
+				"docker"
+			],
 			"allowedVersions": "/^1\\.[0-9]+\\.[0-9]+-trixie$/"
 		}
 	],
@@ -50,12 +53,22 @@
 		{
 			"customType": "regex",
 			"managerFilePatterns": [
+				"/^\\.github/workflows/ci\\.yml$/",
+				"/^Containerfile(\\.matrix)?$/"
+			],
+			"matchStrings": [
+				"cargo install (?<depName>cargo-audit(?:able)?) --version (?<currentValue>[0-9.]+)"
+			],
+			"datasourceTemplate": "crate"
+		},
+		{
+			"customType": "regex",
+			"managerFilePatterns": [
 				"/^\\.github/workflows/ci\\.yml$/"
 			],
 			"matchStrings": [
-				"cargo install (?<depName>cargo-audit) --version (?<currentValue>[0-9.]+)"
-			],
-			"datasourceTemplate": "crate"
+				"# renovate: datasource=(?<datasource>rust-version) depName=(?<depName>rust)\\s+RUSTUP_TOOLCHAIN:\\s*(?<currentValue>[0-9.]+)"
+			]
 		}
 	],
 	"enabledManagers": [
