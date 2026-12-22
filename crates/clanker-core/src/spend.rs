@@ -81,9 +81,7 @@ pub fn blocked(
         return Ok(None);
     }
     let (d, m) = db.totals(user, day)?;
-    Ok(if db.unknown_month.as_deref() == Some(&day[..7]) {
-        Some("unpriced")
-    } else if m >= usd(c.limits.monthly_usd) {
+    Ok(if m >= usd(c.limits.monthly_usd) {
         Some("monthly")
     } else if d >= daily {
         Some("daily")
@@ -138,7 +136,14 @@ impl Usage {
             a.short = n(&u["prompt_tokens_details"]["created_cache_tokens"]).min(p - a.read);
             a.input = p - a.read - a.short;
             a.output = n(&u["completion_tokens"]);
-            return (a, micros(&u["request_cost_usd"], &V::Null));
+            let cost = micros(&u["request_cost_usd"], &V::Null).or_else(|| {
+                if u["prompt_tokens"].is_u64() && u["completion_tokens"].is_u64() {
+                    a.price(prices?)
+                } else {
+                    None
+                }
+            });
+            return (a, cost);
         }
         let t = &u["opencode"]["tokens"];
         if t["input"].is_number() && t["output"].is_number() {
@@ -165,11 +170,26 @@ impl Usage {
         let cost = match provider {
             "opencode-go" if u["cost"].is_null() => micros(&u["opencode"]["allowance"], &V::Null),
             "opencode-go" | "opencode-zen" => micros(&u["cost"], &u["opencode"]["allowance"]),
-            _ if u["input_tokens"].is_u64() && u["output_tokens"].is_u64() => {
-                prices.and_then(|p| a.price(p))
-            }
             _ => None,
-        };
+        }
+        .or_else(|| {
+            if (u["input_tokens"].is_u64() && u["output_tokens"].is_u64())
+                || (t["input"].is_u64() && t["output"].is_u64())
+            {
+                a.price(prices?)
+            } else {
+                None
+            }
+        });
+        if cost.is_none() {
+            a.cost = if provider == "anthropic" {
+                a.search * 10000
+            } else {
+                micros(&u["cost"], &V::Null)
+                    .or_else(|| micros(&u["opencode"]["allowance"], &V::Null))
+                    .unwrap_or_default()
+            };
+        }
         (a, cost)
     }
     fn price(&self, p: Prices) -> Option<i64> {

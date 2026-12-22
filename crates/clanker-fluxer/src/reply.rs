@@ -39,6 +39,7 @@ struct Output {
     moving: bool,
     ids: Vec<String>,
     parts: Vec<String>,
+    deleted: std::collections::HashSet<String>,
 }
 impl Reply {
     pub fn new(app: Arc<App>, msg: V, starter: Option<V>, thread: bool, batch: bool) -> Self {
@@ -58,6 +59,7 @@ impl Reply {
                 moving,
                 ids: vec![],
                 parts: vec![],
+                deleted: Default::default(),
             }),
         }
     }
@@ -97,16 +99,21 @@ impl Reply {
                 )
                 .await;
         }
-        self.app.state.lock().unwrap().channels.insert(
-            thread.into(),
-            Channel {
-                owner: self.app.bot.clone(),
-                parent: ch.clone(),
-                guild: string(&self.msg["guild_id"]).into(),
-                name: name.into(),
-                kind: 11,
-            },
-        );
+        self.app
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .channels
+            .insert(
+                thread.into(),
+                Channel {
+                    owner: self.app.bot.clone(),
+                    parent: ch.clone(),
+                    guild: string(&self.msg["guild_id"]).into(),
+                    name: name.into(),
+                    kind: 11,
+                },
+            );
         out.ids.clear();
         out.parts.clear();
         out.channel = thread.into();
@@ -121,7 +128,7 @@ impl Reply {
     ) -> Result<Vec<String>> {
         let mut out = self.output.lock().await;
         let limit = self.app.engine.settings.config.replies.thread_after_chars;
-        if out.moving && !notice && units(text.trim()) > limit {
+        if out.moving && !notice && units(clanker_core::render::answer_text(text).trim()) > limit {
             self.move_thread(&mut out).await
         }
         let mut text = if out.moving && !finalized {
@@ -135,7 +142,9 @@ impl Reply {
         let parts = split(&text, 4000);
         let guild = self.msg["guild_id"].as_str();
         for (i, part) in parts.iter().enumerate() {
-            if out.parts.get(i) == Some(part) {
+            if out.parts.get(i) == Some(part)
+                || out.ids.get(i).is_some_and(|id| out.deleted.contains(id))
+            {
                 continue;
             }
             let reply = if out.thread {
@@ -143,7 +152,12 @@ impl Reply {
             } else if i == 0 {
                 self.msg["id"].as_str()
             } else {
-                Some(out.ids[i - 1].as_str())
+                out.ids[..i]
+                    .iter()
+                    .rev()
+                    .find(|id| !out.deleted.contains(*id))
+                    .map(String::as_str)
+                    .or_else(|| self.msg["id"].as_str())
             };
             let edit = out.ids.get(i).map(String::as_str);
             let send = |body| {
@@ -156,7 +170,29 @@ impl Reply {
                     !out.thread && i == 0 && guild.is_some(),
                 )
             };
-            let mid = match send(part).await {
+            let mut result = send(part).await;
+            if edit.is_some()
+                && let Err(e) = &result
+                && e.downcast_ref::<Error>()
+                    .is_some_and(|e| e.0 == 0 || e.0 >= 500)
+            {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                result = send(part).await;
+            }
+            let mid = match result {
+                Err(e)
+                    if edit.is_some() && e.downcast_ref::<Error>().is_some_and(|e| e.0 == 404) =>
+                {
+                    self.app
+                        .engine
+                        .replay
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .invalidate(&out.ids[i]);
+                    let deleted = out.ids[i].clone();
+                    out.deleted.insert(deleted);
+                    continue;
+                }
                 Err(e)
                     if e.downcast_ref::<Error>()
                         .is_some_and(|e| e.1 == "CONTENT_BLOCKED") =>
@@ -193,7 +229,12 @@ impl Reply {
                 }
             }
         }
-        Ok(out.ids.clone())
+        Ok(out
+            .ids
+            .iter()
+            .filter(|id| !out.deleted.contains(*id))
+            .cloned()
+            .collect())
     }
 }
 #[async_trait]
@@ -205,19 +246,18 @@ impl Platform for Reply {
             turn.roles.clone()
         };
         let c = &self.app.engine.settings.config;
-        let allowed = self.app.engine.store.lock().unwrap().policy(c)?.allowed(
-            c,
-            &turn.user,
-            turn.guild.as_deref(),
-            &roles,
-        );
+        let allowed = self
+            .app
+            .engine
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .policy(c)?
+            .allowed(c, &turn.user, turn.guild.as_deref(), &roles);
         Ok(allowed.then_some(roles))
     }
     async fn history(&self, tier: &Tier, replay: bool) -> Result<Option<Chain>> {
-        match self.build(tier, replay).await? {
-            None if replay => self.build(tier, false).await,
-            v => Ok(v),
-        }
+        self.build(tier, replay).await
     }
     async fn stream(&self, mut rx: watch::Receiver<Frame>) {
         let mut tick = tokio::time::interval(Duration::from_secs(8));
@@ -251,7 +291,7 @@ impl Platform for Reply {
             self.app
                 .state
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .inserted
                 .entry(string(&self.msg["channel_id"]).into())
                 .or_default()
@@ -270,7 +310,7 @@ impl Platform for Reply {
         let _ = self.app.rest.call(Method::PUT, &path, V::Null).await;
     }
     async fn dm(&self, user: &str, text: &str) -> Result<()> {
-        self.app.rest.dm(user, text).await
+        self.app.rest.dm(&self.app.engine, user, text).await
     }
     fn presence(&self, text: String) {
         self.app.presence.send_replace(presence(

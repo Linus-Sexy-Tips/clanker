@@ -28,6 +28,14 @@ fn path(s: &str) -> String {
 }
 pub fn valid(raw: &str, allowed: &[String], blocked: &[String]) -> Option<String> {
     let u = Url::parse(raw.trim()).ok()?;
+    // A second decoding could change the path seen by the origin.
+    if percent_decode_str(u.path())
+        .decode_utf8()
+        .ok()?
+        .contains('%')
+    {
+        return None;
+    }
     let host = u.domain()?.trim_end_matches('.');
     if !matches!(u.scheme(), "http" | "https")
         || !u.username().is_empty()
@@ -73,16 +81,24 @@ pub struct Web {
 impl Web {
     pub fn new(messages: &[V], saved: &[String], search: usize, fetch: usize) -> Self {
         static URL: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r#"https?://[^\s<>"'\x60]+"#).unwrap());
+            LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<>\[\]"'\x60]+"#).unwrap());
         let mut known: HashSet<_> = saved.iter().cloned().collect();
         // Only human text and validated search result URLs grant fetch permission.
         for m in messages.iter().filter(|m| m["role"] == "user") {
             for b in array(&m["content"]).iter().filter(|b| b["type"] == "text") {
                 for item in URL.find_iter(string(&b["text"])) {
-                    let mut raw = item.as_str().trim_end_matches(['.', ',', ']', ';', '!']);
-                    while raw.ends_with(')') && raw.matches(')').count() > raw.matches('(').count()
-                    {
-                        raw = &raw[..raw.len() - 1]
+                    let mut raw = item.as_str();
+                    let mut extra = raw
+                        .matches(')')
+                        .count()
+                        .saturating_sub(raw.matches('(').count());
+                    loop {
+                        raw = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+                        if extra == 0 || !raw.ends_with(')') {
+                            break;
+                        }
+                        raw = &raw[..raw.len() - 1];
+                        extra -= 1;
                     }
                     if let Some(u) = valid(raw, &[], &[]) {
                         known.insert(canonical(&u));
@@ -98,19 +114,19 @@ impl Web {
             fetch,
         }
     }
-    pub fn request(&mut self, c: &Tools, tool: &V) -> Option<(&'static str, V)> {
+    pub fn request(&mut self, c: &Tools, tool: &V) -> Result<(&'static str, V), &'static str> {
         let s = &c.web_search;
         let f = &c.web_fetch;
         if c.provider != "exa" {
-            return None;
+            return Err("Web tools are unavailable.");
         }
         match string(&tool["name"]) {
             "web_search" if self.search > 0 => {
-                self.search -= 1;
-                let q = tool["input"]["query"].as_str()?.trim();
+                let q = string(&tool["input"]["query"]).trim();
                 if q.is_empty() {
-                    return None;
+                    return Err("Supply a nonempty search query.");
                 }
+                self.search -= 1;
                 let mut body = json!({"query":q,"type":"auto","numResults":8,"contents":{"highlights":{"maxCharacters":1000}}});
                 if !s.allowed_domains.is_empty() {
                     body["includeDomains"] = json!(s.allowed_domains)
@@ -121,24 +137,27 @@ impl Web {
                 if let Some(cc) = s.user_location.as_ref().and_then(|l| l.country.as_ref()) {
                     body["userLocation"] = json!(cc)
                 }
-                Some(("search", body))
+                Ok(("search", body))
             }
             "web_fetch" if self.fetch > 0 => {
-                self.fetch -= 1;
                 let u = valid(
                     string(&tool["input"]["url"]),
                     &f.allowed_domains,
                     &f.blocked_domains,
-                )?;
+                )
+                .ok_or("URL is invalid or blocked by domain policy.")?;
                 if !self.known.contains(&canonical(&u)) {
-                    return None;
+                    return Err("Use an exact URL from a user message or search result.");
                 }
-                Some((
+                self.fetch -= 1;
+                Ok((
                     "contents",
                     json!({"urls":[u],"text":{"maxCharacters":2*f.max_content_tokens},"maxAgeHours":24}),
                 ))
             }
-            _ => None,
+            "web_fetch" => Err("No fetches remaining."),
+            "web_search" => Err("No searches remaining."),
+            _ => Err("Unknown web tool."),
         }
     }
     pub fn results(&mut self, c: &Tools, path: &str, body: &V, v: &V) -> String {
@@ -175,10 +194,14 @@ impl Web {
             if search && self.known.insert(canonical(&u)) {
                 self.search_urls.push(canonical(&u));
             }
-            if !search {
+            if !search && c.web_fetch.citations {
                 self.sources.fetched.push(u.clone())
             }
-            let i = self.sources.add(&u, &title);
+            let marker = if search || c.web_fetch.citations {
+                format!("[{}] ", self.sources.add(&u, &title))
+            } else {
+                String::new()
+            };
             let highlights = array(&r["highlights"])
                 .iter()
                 .filter_map(V::as_str)
@@ -189,7 +212,7 @@ impl Web {
             } else {
                 string(&r["text"])
             };
-            text += &format!("[{i}] {title} {date}\n{u}\n{snippet}\n");
+            text += &format!("{marker}{title} {date}\n{u}\n{snippet}\n");
             if text.len() >= budget {
                 text.truncate(text.floor_char_boundary(budget - 14));
                 text += "\n[Truncated]";
@@ -215,9 +238,19 @@ pub async fn post(
         .await
         .map_err(|_| 0u16)?;
     if !r.status().is_success() {
+        tracing::warn!(
+            provider = "exa",
+            kind = "http",
+            status = r.status().as_u16(),
+            request_id = crate::provider::request_id(r.headers()),
+            "web request failed"
+        );
         return Err(r.status().as_u16());
     }
-    let v = r.json::<V>().await.unwrap_or_default();
+    let v = r.json::<V>().await.map_err(|_| 0u16)?;
+    if !v["results"].is_array() || !v["error"].is_null() {
+        return Err(0);
+    }
     let cost = micros(&v["costDollars"]["total"], &V::Null);
     Ok((v, cost))
 }

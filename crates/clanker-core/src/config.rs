@@ -402,11 +402,45 @@ pub struct Tier {
     pub system: String,
     pub fingerprint: String,
 }
+pub fn table(text: &str) -> Result<toml::Table> {
+    toml::from_str(text).map_err(|e: toml::de::Error| {
+        let offset = e.span().map_or(0, |s| s.start);
+        let line = text[..text.floor_char_boundary(offset)]
+            .bytes()
+            .filter(|b| *b == b'\n')
+            .count()
+            + 1;
+        anyhow::anyhow!("invalid TOML syntax near line {line}")
+    })
+}
+pub fn decode<T: serde::de::DeserializeOwned>(value: toml::Value, prefix: &str) -> Result<T> {
+    use serde::de::IntoDeserializer;
+    serde_path_to_error::deserialize(value.into_deserializer()).map_err(|e| {
+        let path = e.path().to_string();
+        let message = e.inner().message();
+        let mut key = format!("{prefix}{}", path.trim_matches('.'));
+        for reason in ["missing field", "unknown field"] {
+            if message.starts_with(reason)
+                && let Some(field) = message.split('\x60').nth(1)
+            {
+                if !key.ends_with(field) {
+                    if !key.is_empty() && !key.ends_with('.') {
+                        key.push('.');
+                    }
+                    key += field;
+                }
+                return anyhow::anyhow!("{key}: {reason}");
+            }
+        }
+        let expected = message
+            .split_once("expected ")
+            .map_or("a valid value", |(_, v)| v);
+        anyhow::anyhow!("{key}: expected {expected}")
+    })
+}
 impl Settings {
     pub fn parse(text: &str, dir: &Path) -> Result<Self> {
-        let c: Config = toml::from_str(text).map_err(|e: toml::de::Error| {
-            anyhow::anyhow!("invalid TOML or config key at {:?}", e.span())
-        })?;
+        let c = decode(table(text)?.into(), "")?;
         Self::validate(c, dir, id, id)
     }
     pub fn validate(
@@ -415,146 +449,239 @@ impl Settings {
         id: fn(&str) -> bool,
         group_id: fn(&str) -> bool,
     ) -> Result<Self> {
-        let zone = TimeZone::get(&c.timezone)?;
-        ensure!(
-            id(&c.owner_id) && !c.access.blocked_users.contains(&c.owner_id),
-            "invalid or blocked owner"
-        );
+        let zone = TimeZone::get(&c.timezone).context("timezone: unknown time zone")?;
+        let owner = if c.matrix { "matrix.owner" } else { "owner_id" };
+        ensure!(id(&c.owner_id), "{owner}: invalid ID");
+        let prefix = if c.matrix { "matrix." } else { "" };
         for (key, g) in &c.guilds {
-            ensure!(
-                group_id(key) && g.roles.iter().chain(&g.channels).all(|x| id(x)),
-                "invalid guild IDs"
-            )
+            let group = if c.matrix { "matrix.rooms" } else { "guilds" };
+            ensure!(group_id(key), "{group}.{key}: invalid ID");
+            for (field, values) in [("roles", &g.roles), ("channels", &g.channels)] {
+                for (i, v) in values.iter().enumerate() {
+                    ensure!(id(v), "{group}.{key}.{field}[{i}]: invalid ID");
+                }
+            }
         }
-        ensure!(
-            c.access
-                .users
-                .iter()
-                .chain(&c.access.blocked_users)
-                .chain(&c.pro.users)
-                .chain(&c.pro.roles)
-                .all(|x| id(x)),
-            "invalid user or role"
-        );
-        for (s, schemes) in [
-            (c.api_url.as_str(), ["http", "https"]),
+        for (field, values) in [
+            ("access.users", &c.access.users),
+            ("access.blocked_users", &c.access.blocked_users),
+            ("pro.users", &c.pro.users),
+            ("pro.roles", &c.pro.roles),
+        ] {
+            let prefix = if field.starts_with("access") {
+                prefix
+            } else {
+                ""
+            };
+            for (i, v) in values.iter().enumerate() {
+                ensure!(id(v), "{prefix}{field}[{i}]: invalid ID");
+                ensure!(
+                    field != "access.blocked_users" || *v != c.owner_id,
+                    "{prefix}{field}[{i}]: cannot block owner"
+                );
+            }
+        }
+        for (key, raw, schemes) in [
+            ("api_url", c.api_url.as_str(), ["http", "https"]),
             (
+                "gateway_url",
                 c.gateway_url
                     .as_deref()
                     .unwrap_or("wss://gateway.fluxer.app"),
                 ["ws", "wss"],
             ),
         ] {
-            let u = Url::parse(s)?;
             ensure!(
-                schemes.contains(&u.scheme()) && u.host().is_some() && !s.contains(['?', '#']),
-                "invalid endpoint"
-            )
+                Url::parse(raw).is_ok_and(|u| schemes.contains(&u.scheme())
+                    && u.host().is_some()
+                    && !raw.contains(['?', '#'])),
+                "{key}: expected {} or {} endpoint without query or fragment",
+                schemes[0],
+                schemes[1]
+            );
         }
-        Url::parse(&c.source_url)?;
-        if !c.health.ping_url.is_empty() {
-            ensure!(
-                matches!(Url::parse(&c.health.ping_url)?.scheme(), "http" | "https"),
-                "invalid ping URL"
-            )
-        }
+        Url::parse(&c.source_url).context("source_url: invalid URL")?;
         ensure!(
-            !c.data_dir.is_empty()
-                && matches!(c.log.level.as_str(), "debug" | "info" | "warn" | "error")
-                && matches!(
-                    c.presence.status.as_str(),
-                    "online" | "idle" | "dnd" | "invisible"
-                )
-                && c.presence.custom_status.encode_utf16().count() <= 128
-                && c.replies.thread_after_chars <= 4000,
-            "invalid runtime settings"
+            c.health.ping_url.is_empty()
+                || Url::parse(&c.health.ping_url)
+                    .is_ok_and(|u| matches!(u.scheme(), "http" | "https")),
+            "health.ping_url: expected HTTP or HTTPS URL"
+        );
+        ensure!(!c.data_dir.is_empty(), "data_dir: cannot be empty");
+        ensure!(
+            matches!(c.log.level.as_str(), "debug" | "info" | "warn" | "error"),
+            "log.level: expected debug, info, warn or error"
+        );
+        ensure!(
+            matches!(
+                c.presence.status.as_str(),
+                "online" | "idle" | "dnd" | "invisible"
+            ),
+            "presence.status: expected online, idle, dnd or invisible"
         );
         let l = &c.limits;
         let money = |n| (0.0..=1_000_000.).contains(&n);
-        ensure!(
-            money(l.user_daily_usd)
-                && money(l.monthly_usd)
-                && money(c.pro.user_daily_usd)
-                && matches!(l.notice.as_str(), "reply" | "dm")
-                && l.cooldown_seconds <= 3600
-                && (1..=64).contains(&l.max_concurrent)
-                && l.max_queue <= 256,
-            "invalid limits"
-        );
-        for o in &l.overrides {
-            ensure!(
-                o.user.is_some() != o.role.is_some()
-                    && o.user.as_deref().or(o.role.as_deref()).is_some_and(id)
-                    && money(o.user_daily_usd),
-                "invalid override"
-            )
+        for (key, value) in [
+            ("limits.user_daily_usd", l.user_daily_usd),
+            ("limits.monthly_usd", l.monthly_usd),
+            ("pro.user_daily_usd", c.pro.user_daily_usd),
+        ] {
+            ensure!(money(value), "{key}: expected 0 to 1000000");
         }
         ensure!(
-            matches!(c.cache.system_ttl.as_str(), "1h" | "5m")
-                && c.cache.replay_ttl_seconds <= 86400
-                && (1..=4096).contains(&c.cache.replay_max_mb),
-            "invalid cache"
+            matches!(l.notice.as_str(), "reply" | "dm"),
+            "limits.notice: expected reply or dm"
         );
+        for (i, o) in l.overrides.iter().enumerate() {
+            ensure!(
+                o.user.is_some() != o.role.is_some(),
+                "limits.overrides[{i}]: specify exactly one of user or role"
+            );
+            for (key, v) in [("user", &o.user), ("role", &o.role)] {
+                ensure!(
+                    v.as_deref().is_none_or(id),
+                    "limits.overrides[{i}].{key}: invalid ID"
+                );
+            }
+            ensure!(
+                money(o.user_daily_usd),
+                "limits.overrides[{i}].user_daily_usd: expected 0 to 1000000"
+            );
+        }
         ensure!(
-            (1..=200).contains(&c.context.max_messages)
-                && c.context.max_images <= 20
-                && c.model.personality.encode_utf16().count() <= 2000,
-            "invalid context or personality"
+            matches!(c.cache.system_ttl.as_str(), "1h" | "5m"),
+            "cache.system_ttl: expected 1h or 5m"
         );
         let (s, f) = (&c.tools.web_search, &c.tools.web_fetch);
         ensure!(
-            matches!(c.tools.provider.as_str(), "anthropic" | "exa")
-                && (1000..=100000).contains(&f.max_content_tokens),
-            "invalid tools"
+            matches!(c.tools.provider.as_str(), "anthropic" | "exa"),
+            "tools.provider: expected anthropic or exa"
         );
-        for (a, b) in [
-            (&s.allowed_domains, &s.blocked_domains),
-            (&f.allowed_domains, &f.blocked_domains),
+        for (key, n, min, max) in [
+            ("limits.cooldown_seconds", l.cooldown_seconds, 0, 3600),
+            ("limits.max_concurrent", l.max_concurrent, 1, 64),
+            ("limits.max_queue", l.max_queue, 0, 256),
+            (
+                "presence.custom_status",
+                c.presence.custom_status.encode_utf16().count(),
+                0,
+                128,
+            ),
+            (
+                "replies.thread_after_chars",
+                c.replies.thread_after_chars,
+                0,
+                4000,
+            ),
+            (
+                "cache.replay_ttl_seconds",
+                c.cache.replay_ttl_seconds,
+                0,
+                86400,
+            ),
+            ("cache.replay_max_mb", c.cache.replay_max_mb, 1, 4096),
+            ("context.max_messages", c.context.max_messages, 1, 200),
+            ("context.max_images", c.context.max_images, 0, 20),
+            (
+                "model.personality",
+                c.model.personality.encode_utf16().count(),
+                0,
+                2000,
+            ),
+            (
+                "tools.web_fetch.max_content_tokens",
+                f.max_content_tokens,
+                1000,
+                100000,
+            ),
+        ] {
+            ensure!((min..=max).contains(&n), "{key}: expected {min} to {max}");
+        }
+        for (tool, a, b) in [
+            ("web_search", &s.allowed_domains, &s.blocked_domains),
+            ("web_fetch", &f.allowed_domains, &f.blocked_domains),
         ] {
             ensure!(
-                (a.is_empty() || b.is_empty())
-                    && a.len() + b.len() <= 100
-                    && a.iter().chain(b).all(|d| (1..=253).contains(&d.len())),
-                "invalid domain lists"
-            )
+                a.is_empty() || b.is_empty(),
+                "tools.{tool}.blocked_domains: conflicts with allowed_domains"
+            );
+            for (field, values) in [("allowed_domains", a), ("blocked_domains", b)] {
+                ensure!(
+                    values.len() <= 100,
+                    "tools.{tool}.{field}: at most 100 domains"
+                );
+                for (i, d) in values.iter().enumerate() {
+                    ensure!(
+                        (1..=253).contains(&d.len()),
+                        "tools.{tool}.{field}[{i}]: expected 1 to 253 bytes"
+                    );
+                }
+            }
         }
         if let Some(loc) = &s.user_location {
             if let Some(z) = &loc.timezone {
-                TimeZone::get(z)?;
+                TimeZone::get(z)
+                    .context("tools.web_search.user_location.timezone: unknown time zone")?;
+            }
+            for (k, v) in [("city", &loc.city), ("region", &loc.region)] {
+                ensure!(
+                    v.as_ref().is_none_or(|x| (1..=255).contains(&x.len())),
+                    "tools.web_search.user_location.{k}: expected 1 to 255 bytes"
+                );
             }
             ensure!(
-                loc.city
-                    .iter()
-                    .chain(&loc.region)
-                    .all(|x| (1..=255).contains(&x.len()))
-                    && loc
-                        .country
-                        .as_ref()
-                        .is_none_or(|x| x.len() == 2 && x.bytes().all(|b| b.is_ascii_uppercase())),
-                "invalid user location"
-            )
+                loc.country
+                    .as_ref()
+                    .is_none_or(|x| x.len() == 2 && x.bytes().all(|b| b.is_ascii_uppercase())),
+                "tools.web_search.user_location.country: expected two uppercase letters"
+            );
         }
         for (k, p) in &c.prices {
-            let valid = |a: [f64; 5]| a.iter().all(|n| n.is_finite() && *n >= 0.);
-            ensure!(
-                !k.is_empty()
-                    && valid([
-                        p.input,
-                        p.output,
-                        p.cache_read,
-                        p.cache_write_5m,
-                        p.cache_write_1h
-                    ])
-                    && p.long_context.as_ref().is_none_or(|v| v.threshold > 0
-                        && valid([
-                            v.input,
-                            v.output,
-                            v.cache_read,
-                            v.cache_write_5m,
-                            v.cache_write_1h
-                        ])),
-                "invalid prices"
-            )
+            ensure!(!k.is_empty(), "prices: empty model ID");
+            let validate = |suffix: &str, values: [f64; 5]| -> Result<()> {
+                for (key, n) in [
+                    "input",
+                    "output",
+                    "cache_read",
+                    "cache_write_5m",
+                    "cache_write_1h",
+                ]
+                .into_iter()
+                .zip(values)
+                {
+                    ensure!(
+                        n.is_finite() && n >= 0.,
+                        "prices.{k}{suffix}.{key}: expected finite nonnegative price"
+                    );
+                }
+                Ok(())
+            };
+            validate(
+                "",
+                [
+                    p.input,
+                    p.output,
+                    p.cache_read,
+                    p.cache_write_5m,
+                    p.cache_write_1h,
+                ],
+            )?;
+            if let Some(v) = &p.long_context {
+                ensure!(
+                    v.threshold > 0,
+                    "prices.{k}.long_context.threshold: must be positive"
+                );
+                validate(
+                    ".long_context",
+                    [
+                        v.input,
+                        v.output,
+                        v.cache_read,
+                        v.cache_write_5m,
+                        v.cache_write_1h,
+                    ],
+                )?;
+            }
         }
         let m = &mut c.model;
         let p = &mut c.pro;
@@ -565,8 +692,9 @@ impl Settings {
         if p.model.is_none() && (!p.enabled || pp == "anthropic") {
             p.model = Some("claude-sonnet-5-5".into())
         }
-        for (provider, name, effort, max, chain, request, search, fetch, active) in [
+        for (tier, provider, name, effort, max, chain, request, search, fetch, active) in [
             (
+                "model",
                 &m.provider,
                 &m.name,
                 &m.effort,
@@ -578,6 +706,7 @@ impl Settings {
                 true,
             ),
             (
+                "pro",
                 &*pp,
                 &p.model,
                 &p.effort,
@@ -593,21 +722,40 @@ impl Settings {
                 matches!(
                     provider.as_str(),
                     "anthropic" | "opencode-go" | "opencode-zen" | "neuralwatt"
-                ) && matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max"),
-                "invalid provider or effort"
+                ),
+                "{tier}.provider: unsupported provider"
             );
+            ensure!(
+                matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max"),
+                "{tier}.effort: unsupported effort"
+            );
+            let pro = tier == "pro";
+            let ctx = if pro { "pro" } else { "context" };
+            let field = if pro { "pro.model" } else { "model.name" };
             let name = name
                 .as_deref()
                 .filter(|n| !n.is_empty())
-                .context("model ID required")?;
+                .with_context(|| format!("{field}: model ID required"))?;
             ensure!(
-                (1024..=128000).contains(&max)
-                    && (1000..=900000).contains(&chain)
-                    && (10000..=1000000).contains(&request)
-                    && (1..=10).contains(&search)
-                    && (1..=10).contains(&fetch),
-                "invalid tier limits"
+                (1024..=128000).contains(&max),
+                "{tier}.max_tokens: expected 1024 to 128000"
             );
+            ensure!(
+                (1000..=900000).contains(&chain),
+                "{ctx}.max_chain_tokens: expected 1000 to 900000"
+            );
+            ensure!(
+                (10000..=1000000).contains(&request),
+                "{ctx}.max_request_tokens: expected 10000 to 1000000"
+            );
+            for (key, n) in [("web_search", search), ("web_fetch", fetch)] {
+                let path = if pro {
+                    format!("pro.{key}_max_uses")
+                } else {
+                    format!("tools.{key}.max_uses")
+                };
+                ensure!((1..=10).contains(&n), "{path}: expected 1 to 10");
+            }
             if !active {
                 continue;
             }
@@ -616,30 +764,34 @@ impl Settings {
                     + usize::from(s.enabled) * search * 4000
                     + usize::from(f.enabled) * fetch * f.max_content_tokens
                     <= request,
-                "request budget exceeded"
+                "{ctx}.max_request_tokens: too small for max_chain_tokens and web budgets"
             );
             ensure!(
                 provider == "anthropic" || c.tools.provider == "exa" || !(s.enabled || f.enabled),
-                "use Exa for non-Anthropic models"
+                "tools.provider: use Exa for non-Anthropic models"
             );
             ensure!(
                 provider != "anthropic" || crate::spend::prices(&c.prices, name).is_some(),
-                "unknown model prices"
+                "{field}: missing prices.{name}"
             );
             ensure!(
                 name != "claude-haiku-5-5"
                     || c.prices.get(name).is_none_or(|r| r.long_context.is_some()),
-                "missing long_context prices"
+                "prices.{name}.long_context: required for Haiku"
             );
         }
         let base = if c.model.system_prompt_file.is_empty() {
             include_str!("prompt.txt").trim().into()
         } else {
-            fs::read_to_string(dir.join(&c.model.system_prompt_file))?
+            fs::read_to_string(dir.join(&c.model.system_prompt_file))
+                .context("model.system_prompt_file: unable to read prompt")?
                 .trim()
                 .to_owned()
         };
-        ensure!(!base.is_empty(), "empty system prompt");
+        ensure!(
+            !base.is_empty(),
+            "model.system_prompt_file: empty system prompt"
+        );
         let personality = if c.model.personality.trim().is_empty() {
             include_str!("personality.txt").trim()
         } else {

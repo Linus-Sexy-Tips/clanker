@@ -6,8 +6,12 @@ use std::{path::Path, sync::Mutex};
 #[path = "../../../../tests/http.rs"]
 mod http;
 #[derive(Default)]
-struct Ledger(Mutex<Vec<Option<i64>>>);
+struct Ledger(Mutex<Vec<Option<i64>>>, Option<Instant>);
 impl Billing for Ledger {
+    fn deadline(&self) -> Instant {
+        self.1
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(300))
+    }
     fn allowed(&self) -> bool {
         true
     }
@@ -214,6 +218,9 @@ async fn rejected_preserved_thinking_rebuilds_only_on_initial_call() {
 
 #[derive(Default)]
 struct PlatformProbe {
+    overflow: bool,
+    history_error: bool,
+    notices: Mutex<Vec<bool>>,
     builds: Mutex<Vec<bool>>,
     replies: Mutex<Vec<String>>,
     dms: Mutex<Vec<String>>,
@@ -226,6 +233,12 @@ impl crate::engine::Platform for PlatformProbe {
     }
     async fn history(&self, _: &Tier, replay: bool) -> Result<Option<Chain>> {
         self.builds.lock().unwrap().push(replay);
+        if self.history_error {
+            anyhow::bail!("history unavailable");
+        }
+        if self.overflow && replay {
+            return Ok(None);
+        }
         let mut ch = chain();
         ch.replayed = replay;
         if replay {
@@ -239,7 +252,8 @@ impl crate::engine::Platform for PlatformProbe {
     async fn stream(&self, mut rx: watch::Receiver<Frame>) {
         while rx.changed().await.is_ok() {}
     }
-    async fn finish(&self, text: &str, _: bool) -> Result<Vec<String>> {
+    async fn finish(&self, text: &str, notice: bool) -> Result<Vec<String>> {
+        self.notices.lock().unwrap().push(notice);
         self.replies.lock().unwrap().push(text.into());
         Ok(vec!["answer".into()])
     }
@@ -318,4 +332,204 @@ async fn sse_partial_delta_and_signature() {
     }
     assert_eq!(state.blocks[0]["signature"], "signed");
     assert_eq!(state.blocks[1]["input"]["query"], "hello");
+}
+
+#[test]
+fn retry_after_deadline_and_sanitized_request_ids() {
+    let now = Instant::now();
+    for (turn, cap) in [(30, 30), (100, 60)] {
+        assert_eq!(
+            header_deadline(now + Duration::from_secs(turn), now),
+            now + Duration::from_secs(cap)
+        );
+    }
+    assert_eq!(retry_delay(429, Some("999"), 1), Duration::from_secs(10));
+    assert_eq!(
+        retry_delay(503, Some("1.5"), 1),
+        Duration::from_millis(1500)
+    );
+    assert_eq!(retry_delay(502, Some("3"), 1), Duration::from_millis(500));
+    let mut t = settings().tier(false, None);
+    t.max_tokens = 128000;
+    assert!(turn_timeout(&t) >= timeout(&t));
+    let mut h = reqwest::header::HeaderMap::new();
+    h.insert("request-id", "bad id with spaces".parse().unwrap());
+    assert_eq!(request_id(&h), None);
+    h.insert("request-id", "req-123".parse().unwrap());
+    assert_eq!(request_id(&h), Some("req-123"));
+}
+#[tokio::test]
+async fn interrupted_streams_and_truncated_exa_are_not_unpriced() {
+    let s = settings();
+    let mut t = s.tier(false, None);
+    t.provider = "opencode-zen".into();
+    for extra in ["", "data: {\"type\":\"error\",\"error\":{}}\n"] {
+        let data = events(
+            json!({"type":"text","text":"partial"}),
+            "end_turn",
+            json!({"output_tokens":2}),
+        );
+        let data = format!(
+            "{}{extra}",
+            data.split("data: {\"type\":\"message_stop\"}")
+                .next()
+                .unwrap()
+        );
+        let (url, job) = http::serve(vec![(200, data), (200, "{\"results\":[".into())]).await;
+        let db = Ledger::default();
+        let p = client(url.clone(), &t.provider);
+        assert!(matches!(
+            p.run(
+                &s.config,
+                &t,
+                &mut chain(),
+                &db,
+                &watch::channel(Frame::default()).0
+            )
+            .await,
+            Outcome::Failed
+        ));
+        assert_eq!(*db.0.lock().unwrap(), [Some(0)]);
+        assert!(
+            exa::post(&p.client, &url, "mock", "search", &json!({}))
+                .await
+                .is_err()
+        );
+        job.await.unwrap();
+    }
+}
+#[tokio::test]
+async fn cutoff_and_denied_tools_are_answers_after_overflow() {
+    for reject in [false, true] {
+        let mut responses = vec![];
+        if reject {
+            responses.push((200,events(json!({"type":"tool_use","id":"a","name":"web_fetch","input":{"url":"https://unknown.example"}}),"tool_use",json!({"output_tokens":1}))));
+        }
+        responses.push((
+            200,
+            events(
+                json!({"type":"text","text":"answer"}),
+                if reject { "end_turn" } else { "max_tokens" },
+                json!({"output_tokens":1}),
+            ),
+        ));
+        let (url, job) = http::serve(responses).await;
+        let engine = crate::engine::Engine::new(
+            settings(),
+            crate::store::Store::open(":memory:").unwrap(),
+            client(url, "anthropic"),
+        );
+        let p = PlatformProbe {
+            overflow: true,
+            ..Default::default()
+        };
+        engine.run(&p, turn()).await.unwrap();
+        assert_eq!(*p.builds.lock().unwrap(), [true, false]);
+        assert_eq!(*p.notices.lock().unwrap(), [false]);
+        let requests = job.await.unwrap();
+        if reject {
+            assert!(requests[1].contains("exact URL"));
+        }
+    }
+}
+#[tokio::test]
+async fn history_failure_never_blames_provider() {
+    let mut s = settings();
+    s.config.limits.cooldown_seconds = 0;
+    let engine = crate::engine::Engine::new(
+        s,
+        crate::store::Store::open(":memory:").unwrap(),
+        client("unused".into(), "anthropic"),
+    );
+    let p = PlatformProbe {
+        history_error: true,
+        ..Default::default()
+    };
+    for _ in 0..3 {
+        assert!(engine.run(&p, turn()).await.is_err());
+    }
+    assert!(p.dms.lock().unwrap().is_empty() && p.replies.lock().unwrap().is_empty());
+}
+#[test]
+fn repeated_function_names_and_unknown_stop() {
+    let mut stream = Stream::default();
+    for part in ["{", "}"] {
+        let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"web_fetch","arguments":part}}]},"finish_reason":"pause_turn"}]});
+        stream.line(&format!("data: {chunk}"), true).unwrap();
+    }
+    stream.finish(true);
+    assert_eq!(stream.blocks[0]["name"], "web_fetch");
+    assert_eq!(stream.stop, "end_turn");
+}
+
+#[tokio::test]
+async fn deadline_preserves_partial_usage() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 8192];
+        socket.read_exact(&mut buf[..1]).await.unwrap();
+        let prefix = "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n";
+        socket.write_all(prefix.as_bytes()).await.unwrap();
+        sleep(Duration::from_secs(5)).await;
+    });
+    let s = settings();
+    let t = s.tier(false, None);
+    let db = Ledger(
+        Default::default(),
+        Some(Instant::now() + Duration::from_millis(500)),
+    );
+    let result = client(url, &t.provider)
+        .run(
+            &s.config,
+            &t,
+            &mut chain(),
+            &db,
+            &watch::channel(Frame::default()).0,
+        )
+        .await;
+    assert!(matches!(result, Outcome::Failed));
+    assert_eq!(*db.0.lock().unwrap(), [Some(11)]);
+    task.abort();
+}
+#[tokio::test]
+async fn empty_search_reports_specific_tool_error() {
+    let (url, job) = http::serve(vec![
+        (
+            200,
+            events(
+                json!({"type":"tool_use","id":"1","name":"web_search","input":{"query":"q"}}),
+                "tool_use",
+                json!({"output_tokens":1}),
+            ),
+        ),
+        (
+            200,
+            json!({"results":[],"costDollars":{"total":0}}).to_string(),
+        ),
+        (
+            200,
+            events(
+                json!({"type":"text","text":"none"}),
+                "end_turn",
+                json!({"output_tokens":2}),
+            ),
+        ),
+    ])
+    .await;
+    let s = settings();
+    let t = s.tier(false, None);
+    let result = client(url, &t.provider)
+        .run(
+            &s.config,
+            &t,
+            &mut chain(),
+            &Ledger::default(),
+            &watch::channel(Frame::default()).0,
+        )
+        .await;
+    assert!(matches!(result, Outcome::Answer(_, true)));
+    assert!(job.await.unwrap()[2].contains("No matching search results."));
 }

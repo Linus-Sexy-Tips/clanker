@@ -103,7 +103,10 @@ impl App {
                 match &caps[1] {
                     "@&" => "@role".into(),
                     "#" => {
-                        let st = self.state.lock().unwrap();
+                        let st = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let channel =
                             st.channels.get(id).filter(|ch| {
                                 ch.guild == guild
@@ -134,7 +137,11 @@ impl App {
 }
 impl Reply {
     fn context(&self) -> String {
-        let st = self.app.state.lock().unwrap();
+        let st = self
+            .app
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let place = if let Some(g) = self.msg["guild_id"].as_str() {
             let name = st.guilds.get(g).map_or("unknown", String::as_str);
             let channel = st
@@ -202,7 +209,14 @@ impl Reply {
             };
             // Earlier payers can receive their answer after the next payer has posted.
             let later = history.split_off(idx + 1);
-            if let Some(inserted) = self.app.state.lock().unwrap().inserted.get(ch) {
+            if let Some(inserted) = self
+                .app
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .inserted
+                .get(ch)
+            {
                 for (after, ids) in inserted {
                     if let Some(i) = history.iter().position(|m| m["id"] == *after) {
                         let answers = later.iter().filter(|m| {
@@ -246,14 +260,20 @@ impl Reply {
             }
             root = key.into();
             let assistant = m["author"]["id"] == app.bot;
-            if !app.engine.notices.lock().unwrap().contains_key(key) {
+            if !app
+                .engine
+                .notices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(key)
+            {
                 if assistant && anchor {
                     anchor = false;
                     let hit = app
                         .engine
                         .replay
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get(&c.cache, key, &t.fingerprint);
                     if let Some(entry) = hit
                         && entry.ids.len() + items.len() <= limit
@@ -269,7 +289,7 @@ impl Reply {
                 let threaded = app
                     .state
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .channels
                     .get(key)
                     .is_some_and(|ch| ch.owner == app.bot);
@@ -285,7 +305,7 @@ impl Reply {
                                     .engine
                                     .notices
                                     .lock()
-                                    .unwrap()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .contains_key(string(&v["id"]))
                         })
                         .take_while(|v| v["author"]["id"] == app.bot)

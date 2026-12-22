@@ -3,7 +3,7 @@
 use crate::{V, config::Cache};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -38,10 +38,21 @@ struct Entry {
 #[derive(Default)]
 pub struct Replay {
     items: VecDeque<Entry>,
+    changed: HashMap<String, Instant>,
+    overflow: Option<Instant>,
     bytes: usize,
 }
 impl Replay {
     pub fn invalidate(&mut self, id: &str) {
+        let now = Instant::now();
+        if self.changed.len() >= 16384 {
+            self.changed.clear();
+            self.overflow = Some(now);
+        }
+        self.changed.insert(id.to_owned(), now);
+        self.evict(id)
+    }
+    pub fn evict(&mut self, id: &str) {
         self.items.retain(|e| {
             if e.chain.ids.iter().any(|i| i == id) {
                 self.bytes -= e.bytes;
@@ -52,6 +63,7 @@ impl Replay {
         })
     }
     pub fn sweep(&mut self, c: &Cache) {
+        self.changed.retain(|_, t| t.elapsed().as_secs() < 3600);
         let ttl = Duration::from_secs(c.replay_ttl_seconds as u64);
         self.items.retain(|e| {
             if e.last.elapsed() >= ttl || e.created.elapsed() >= ttl * 4 {
@@ -75,7 +87,15 @@ impl Replay {
         Some(chain)
     }
     pub fn put(&mut self, c: &Cache, mut chain: Chain, answers: Vec<String>, fingerprint: String) {
-        if c.replay_ttl_seconds == 0 || answers.is_empty() {
+        if c.replay_ttl_seconds == 0
+            || answers.is_empty()
+            || self.overflow.is_some_and(|t| t.elapsed().as_secs() < 3600)
+            || chain
+                .ids
+                .iter()
+                .chain(&answers)
+                .any(|id| self.changed.contains_key(id))
+        {
             return;
         }
         let bytes = serde_json::to_vec(&chain.messages).unwrap().len()

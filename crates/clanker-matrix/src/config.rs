@@ -92,23 +92,17 @@ pub fn room(id: &str) -> bool {
 }
 
 pub fn parse(text: &str, dir: &Path) -> Result<(Settings, Matrix)> {
-    let mut table: toml::Table =
-        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid config"))?;
-    let m: Matrix = table
-        .remove("matrix")
-        .context("missing matrix settings")?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid matrix settings"))?;
-    ensure!(
-        ["owner_id", "access", "guilds", "gateway_url", "api_url"]
-            .iter()
-            .all(|k| !table.contains_key(*k)),
-        "Fluxer keys in Matrix config"
-    );
-    let mut c: Config = table
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid shared settings"))?;
-    let url = Url::parse(&m.homeserver_url)?;
+    use clanker_core::config::{decode, table};
+    let mut table = table(text)?;
+    let m: Matrix = decode(
+        table.remove("matrix").context("matrix: missing settings")?,
+        "matrix.",
+    )?;
+    for k in ["owner_id", "access", "guilds", "gateway_url", "api_url"] {
+        ensure!(!table.contains_key(k), "{k}: Fluxer-only key");
+    }
+    let mut c: Config = decode(table.into(), "")?;
+    let url = Url::parse(&m.homeserver_url).context("matrix.homeserver_url: invalid URL")?;
     ensure!(
         url.scheme() == "https"
             && url.host().is_some()
@@ -117,26 +111,40 @@ pub fn parse(text: &str, dir: &Path) -> Result<(Settings, Matrix)> {
             && url.query().is_none()
             && url.fragment().is_none()
             && url.path() == "/",
-        "expected HTTPS homeserver origin"
+        "matrix.homeserver_url: expected HTTPS homeserver origin"
+    );
+    ensure!(user(&m.user_id), "matrix.user_id: invalid MXID");
+    ensure!(
+        m.user_id != m.owner,
+        "matrix.owner: must differ from matrix.user_id"
     );
     ensure!(
-        user(&m.user_id)
-            && m.user_id != m.owner
-            && !m.device_id.is_empty()
-            && exact(&m.device_id)
-            && m.admins.iter().chain(&m.access.inviters).all(|x| user(x)),
-        "invalid Matrix identity"
+        !m.device_id.is_empty() && exact(&m.device_id),
+        "matrix.device_id: missing or invalid device ID"
+    );
+    for (k, values) in [
+        ("admins", &m.admins),
+        ("access.inviters", &m.access.inviters),
+    ] {
+        for (i, v) in values.iter().enumerate() {
+            ensure!(user(v), "matrix.{k}[{i}]: invalid MXID");
+        }
+    }
+    ensure!(
+        !m.command_prefix.is_empty() && !m.command_prefix.contains(char::is_whitespace),
+        "matrix.command_prefix: expected a single nonempty word"
     );
     ensure!(
-        !m.command_prefix.is_empty()
-            && !m.command_prefix.contains(char::is_whitespace)
-            && (1000..=60000).contains(&m.edit_interval_ms),
-        "invalid prefix or edit interval"
+        (1000..=60000).contains(&m.edit_interval_ms),
+        "matrix.edit_interval_ms: expected 1000 to 60000"
     );
-    ensure!(
-        c.pro.roles.is_empty() && c.limits.overrides.iter().all(|o| o.role.is_none()),
-        "Matrix has no roles"
-    );
+    ensure!(c.pro.roles.is_empty(), "pro.roles: Matrix has no roles");
+    for (i, o) in c.limits.overrides.iter().enumerate() {
+        ensure!(
+            o.role.is_none(),
+            "limits.overrides[{i}].role: Matrix has no roles"
+        );
+    }
     c.matrix = true;
     c.owner_id = m.owner.clone();
     c.admins = m.admins.clone();
@@ -144,12 +152,15 @@ pub fn parse(text: &str, dir: &Path) -> Result<(Settings, Matrix)> {
     c.access.blocked_users = m.access.blocked_users.clone();
     for (id, r) in &m.rooms {
         ensure!(
-            r.prompt.as_ref().is_none_or(|x| x.len() <= 2000)
-                && r.model.as_ref().is_none_or(|x| !x.trim().is_empty()
-                    && ((c.model.provider != "anthropic"
-                        && (!c.pro.enabled || c.pro.provider.as_deref() != Some("anthropic")))
-                        || clanker_core::spend::prices(&c.prices, x).is_some())),
-            "invalid room prompt or model"
+            r.prompt.as_ref().is_none_or(|x| x.len() <= 2000),
+            "matrix.rooms.{id}.prompt: at most 2000 bytes"
+        );
+        ensure!(
+            r.model.as_ref().is_none_or(|x| !x.trim().is_empty()
+                && ((c.model.provider != "anthropic"
+                    && (!c.pro.enabled || c.pro.provider.as_deref() != Some("anthropic")))
+                    || clanker_core::spend::prices(&c.prices, x).is_some())),
+            "matrix.rooms.{id}.model: empty or missing prices"
         );
         c.guilds.insert(
             id.clone(),

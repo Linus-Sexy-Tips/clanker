@@ -95,12 +95,22 @@ pub fn parse(
         _ => return None,
     })
 }
-fn list<'a>(ids: impl Iterator<Item = &'a String>) -> String {
-    let s = ids.map(String::as_str).collect::<Vec<_>>().join(", ");
+fn mention(kind: &str, id: &str) -> String {
+    match kind {
+        "user" if !id.starts_with('@') => format!("<@{id}>"),
+        "role" => format!("<@&{id}>"),
+        _ => id.to_owned(),
+    }
+}
+fn list<'a>(kind: &str, ids: impl Iterator<Item = &'a String>) -> String {
+    let s = ids
+        .map(|id| mention(kind, id))
+        .collect::<Vec<_>>()
+        .join(", ");
     if s.is_empty() { "none".into() } else { s }
 }
-fn members(map: &std::collections::BTreeMap<String, bool>, on: bool) -> String {
-    list(map.iter().filter(|(_, v)| **v == on).map(|(k, _)| k))
+fn members(kind: &str, map: &std::collections::BTreeMap<String, bool>, on: bool) -> String {
+    list(kind, map.iter().filter(|(_, v)| **v == on).map(|(k, _)| k))
 }
 pub struct Answer {
     pub text: String,
@@ -163,6 +173,7 @@ pub fn execute(
         Command::Reset(id) if owner => {
             let before = db.totals(&id, &d)?.0;
             db.reset(&id, &d)?;
+            let id = mention("user", &id);
             format!(
                 "Reset {id}'s usage for today (was {}). The monthly total still counts it.",
                 fmt(before)
@@ -234,12 +245,12 @@ pub fn execute(
             } else {
                 &k
             };
-            format!("{k} {id} was {result}.")
+            format!("{k} {} was {result}.", mention(k, &id))
         }
         Command::Basic(key) => match key.as_str() {
             "help" => {
                 let t = s.tier(pro, None);
-                let dm = if c.dms.enabled || owner {
+                let dm = if owner || c.dms.enabled && p.allowed(c, user, None, &[]) {
                     " You can also DM me."
                 } else {
                     ""
@@ -290,6 +301,7 @@ pub fn execute(
                     fmt(db.totals(user, &d)?.1)
                 );
                 for (id, a, b) in db.per_user(&d)?.iter().take(50) {
+                    let id = mention("user", id);
                     text += &format!("\n{id} — {} this month, {} today", fmt(*b), fmt(*a))
                 }
                 text
@@ -343,19 +355,19 @@ pub fn execute(
                         .partition(|(r, _)| c.guilds.contains_key(r));
                     text = format!(
                         "**Access**\nAdmins: {}\nBlocked: {}\nUsers: {}",
-                        list(p.admins.iter()),
-                        list(p.blocked.iter()),
-                        members(&p.users, true)
+                        list("user", p.admins.iter()),
+                        list("user", p.blocked.iter()),
+                        members("user", &p.users, true)
                     );
                     if c.matrix {
                         text.push_str(&format!(
                             "\nRooms: {}\nRevoked users: {}\nRevoked rooms: {}",
-                            members(&groups, true),
-                            members(&p.users, false),
-                            members(&groups, false)
+                            members("community", &groups, true),
+                            members("user", &p.users, false),
+                            members("community", &groups, false)
                         ));
                     } else {
-                        text.push_str(&format!("\nRoles: {}\nCommunities: {}\nRevoked users: {}\nRevoked roles: {}\nRevoked communities: {}",members(&other,true),members(&groups,true),members(&p.users,false),members(&other,false),members(&groups,false)));
+                        text.push_str(&format!("\nRoles: {}\nCommunities: {}\nRevoked users: {}\nRevoked roles: {}\nRevoked communities: {}",members("role",&other,true),members("community",&groups,true),members("user",&p.users,false),members("role",&other,false),members("community",&groups,false)));
                     }
                 }
                 if c.pro.enabled || key == "pro" {
@@ -369,8 +381,8 @@ pub fn execute(
                             tier.provider,
                             tier.model,
                             tier.effort,
-                            members(&p.pro_users, true),
-                            members(&p.pro_users, false)
+                            members("user", &p.pro_users, true),
+                            members("user", &p.pro_users, false)
                         ));
                     } else {
                         text += &format!(
@@ -378,10 +390,10 @@ pub fn execute(
                             tier.provider,
                             tier.model,
                             tier.effort,
-                            members(&p.pro_users, true),
-                            members(&p.pro_roles, true),
-                            members(&p.pro_users, false),
-                            members(&p.pro_roles, false)
+                            members("user", &p.pro_users, true),
+                            members("role", &p.pro_roles, true),
+                            members("user", &p.pro_users, false),
+                            members("role", &p.pro_roles, false)
                         )
                     }
                 }
@@ -391,6 +403,15 @@ pub fn execute(
         },
         _ => "Only the owner can do that.".into(),
     };
+    if usage && c.limits.enabled {
+        let z = jiff::Timestamp::now().to_zoned_datetime(s.zone.clone());
+        answer.text += &format!(
+            "\nDaily reset at {}. Monthly reset on {} at midnight ({}).",
+            z.tomorrow()?.start_of_day()?.strftime("%F %R %Z"),
+            z.date().last_of_month().tomorrow()?,
+            c.timezone
+        );
+    }
     if usage && db.unknown_month.as_deref() == Some(&d[..7]) {
         answer.text += "\nTotals exclude charges the provider did not report."
     }

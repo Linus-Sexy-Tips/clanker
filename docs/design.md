@@ -14,7 +14,7 @@ User and bot-role mentions, replies to the bot, and messages in its threads can 
 
 ## Matrix
 
-Classic client-server v3 sync drives the bot. A successful sync updates the heartbeat even if there are no events. The first sync establishes room boundaries and skips old messages. Subsequent syncs resume from the saved token. The bot ignores its own events, notices, reactions, edits, and redactions as requests. Edits and redactions invalidate cached turns.
+Classic client-server v3 sync drives the bot. A successful sync updates the heartbeat even if there are no events. The first sync establishes room boundaries and skips old messages. Subsequent syncs resume from the saved token. Each sync requests 100 timeline events per room. Limited timelines backfill up to ten pages of 100 events and log a warning at the limit. The bot ignores its own events, notices, reactions, edits, and redactions as requests. Edits and redactions invalidate cached turns.
 
 A request starts with an explicit mention, an exact bot MXID or Matrix pill, a direct reply to the bot, or the configured prefix. DMs and threads Clanker started also accept unaddressed follow-ups. The bot records its thread roots per room. A thread fallback reply points to a previous event for older clients and does not count as a direct reply.
 
@@ -28,7 +28,7 @@ Blocked users cannot use grants or admin privileges. Commands that change access
 
 ### Delivery
 
-Messages in a room run in order. Consecutive messages by one payer in a bot thread wait for three seconds of quiet, up to fifteen seconds. History stops at the payer's event. Later posts cannot enter that request. The bot checks access again before generation and delivery.
+Addressed messages in a room run in order once decrypted. Commands bypass the turn queue. A bounded pool retries missing keys separately. A third active member suspends DM access until the original pair is alone again. Consecutive messages by one payer in a bot thread wait for three seconds of quiet, up to fifteen seconds. History stops at the payer's event. Later posts cannot enter that request. The bot checks access again before generation and delivery.
 
 A long answer starts a native thread on the question. Replies in existing threads stay there. The first streamed event waits until the thread destination is known. Subsequent updates replace that event. The SDK retries rate-limited sends using the server's delay. Typing lasts thirty seconds and refreshes every fifteen seconds. Public read receipts default to off.
 
@@ -50,12 +50,12 @@ All authorized users can run `help` and `usage`. Admins can inspect `status`, `u
 
 The ledger records provider charges in millionths of a US dollar. Anthropic costs use model prices and reported token counts. OpenCode and Neuralwatt return costs with their responses. Exa charges count toward the same request. The selected timezone sets daily and monthly boundaries.
 
-With limits enabled, zero blocks spending. Calls already in progress can exceed a cap. A missing cost pauses further spending for the month and flags incomplete totals. Disabling caps leaves accounting, cooldowns, per-user serialization, queue limits, and tool budgets in place.
+With limits enabled, zero blocks spending. Calls already in progress can exceed a cap. A completed call without cost metadata uses reported token counts and an explicit model price when available. Only Anthropic has built-in prices. Otherwise the ledger records known charges, counts the missing component as zero, flags incomplete totals, and alerts the owner once per provider per day. Spending continues until a configured cap is reached. Interrupted streams retain reported usage and known charges. Failed or truncated calls do not trigger missing-cost warnings. Disabling caps leaves accounting, cooldowns, per-user serialization, queue limits, and tool budgets in place.
 
 ## Storage
 
 The Fluxer ledger accepts the existing SQLite schema at user version 4. Both instances keep access overrides and owner settings in their own ledger. Matrix stores account and device binding, a public key fingerprint, room boundaries, DM peers, thread roots, sync progress, and event claims in a separate state database.
 
-The bot commits a unique event claim before paid work. Duplicate delivery cannot restart a claimed turn. A crash can lose queued work or an unfinished answer. The bot does not automatically retry those turns after restart.
+The bot commits a unique event claim before paid work. The bot retains claims for 30 days to suppress duplicate delivery. A crash can lose queued work or an unfinished answer. The bot does not automatically retry those turns after restart.
 
 The SDK protects private data in its SQLite stores with a passphrase. The ledger and Matrix state database do not use whole-file encryption. Protect the host volume and its backups. Matrix secret storage holds encrypted cross-signing secrets. Server-side room-key backup is a separate opt-in at initialization.

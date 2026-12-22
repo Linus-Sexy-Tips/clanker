@@ -65,3 +65,34 @@ pub fn healthcheck() -> Result<()> {
 }
 
 mod wire;
+
+pub fn batch_deadline(
+    first: tokio::time::Instant,
+    last: tokio::time::Instant,
+) -> tokio::time::Instant {
+    (first + std::time::Duration::from_secs(15)).min(last + std::time::Duration::from_secs(3))
+}
+#[derive(Debug)]
+pub struct Permanent(pub String);
+impl std::fmt::Display for Permanent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Permanent {}
+pub fn configuration(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<std::io::Error>() {
+        error
+    } else {
+        Permanent(error.to_string()).into()
+    }
+}
+pub fn startup_error(error: &anyhow::Error) -> std::process::ExitCode {
+    let permanent = error.downcast_ref::<Permanent>();
+    let reason = permanent.map_or("runtime or I/O error", |e| e.0.as_str());
+    eprintln!(
+        "{}",
+        json!({"level":"ERROR","message":"startup failed","reason":reason})
+    );
+    std::process::ExitCode::from(if permanent.is_some() { 78 } else { 70 })
+}

@@ -13,7 +13,10 @@ use crate::{
 use anyhow::Result;
 use reqwest::Client;
 use std::{collections::HashMap, time::Duration};
-use tokio::{sync::watch, time::sleep};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep, timeout_at},
+};
 pub struct Providers {
     client: Client,
     keys: HashMap<String, String>,
@@ -28,11 +31,15 @@ pub struct Frame {
 }
 pub trait Billing {
     fn allowed(&self) -> bool;
+    fn deadline(&self) -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
     fn record(&self, provider: &str, usage: Usage, cost: Option<i64>);
     fn fault(&self, provider: &str, status: u16);
 }
 pub enum Outcome {
     Answer(String, bool),
+    Notice(String),
     Rebuild,
     Failed,
 }
@@ -40,6 +47,33 @@ pub fn timeout(t: &Tier) -> Duration {
     Duration::from_secs(
         (60 + t.max_tokens.div_ceil(50) + 10 * (t.searches + t.fetches)).max(180) as u64,
     )
+}
+fn header_deadline(turn: Instant, now: Instant) -> Instant {
+    turn.min(now + Duration::from_secs(60))
+}
+pub fn turn_timeout(t: &Tier) -> Duration {
+    let call = timeout(t);
+    call.max((call * 2).min(Duration::from_secs(1800)))
+}
+fn retry_delay(status: u16, after: Option<&str>, attempt: u64) -> Duration {
+    if matches!(status, 429 | 503)
+        && let Some(n) = after
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite() && *n >= 0.)
+    {
+        return Duration::from_secs_f64(n.min(10.));
+    }
+    Duration::from_millis(500 * attempt)
+}
+pub(crate) fn request_id(headers: &reqwest::header::HeaderMap) -> Option<&str> {
+    ["request-id", "x-request-id"]
+        .iter()
+        .find_map(|k| headers.get(*k)?.to_str().ok())
+        .filter(|s| {
+            s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
 }
 impl Providers {
     pub fn load(c: &Config) -> Result<Self> {
@@ -113,6 +147,7 @@ impl Providers {
         bill: &(dyn Billing + Sync),
         tx: &watch::Sender<Frame>,
     ) -> Outcome {
+        let deadline = bill.deadline();
         let mut web = Web::new(&chain.messages, &chain.search_urls, t.searches, t.fetches);
         for m in &chain.messages {
             if m["role"] == "assistant" {
@@ -133,28 +168,61 @@ impl Providers {
             let mut retries = 0;
             let mut broken = false;
             let stream = loop {
-                if !bill.allowed() {
-                    return stopped(text);
+                if Instant::now() >= deadline {
+                    return Outcome::Failed;
                 }
-                let r = self.request(t, &chain.session, &body).send().await;
+                if !bill.allowed() {
+                    return stopped(&mut web, &text);
+                }
+                let r = timeout_at(
+                    header_deadline(deadline, Instant::now()),
+                    self.request(t, &chain.session, &body).send(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
+                let id = r
+                    .as_ref()
+                    .and_then(|r| request_id(r.headers()))
+                    .map(str::to_owned);
                 let status = r.as_ref().map_or(0, |r| r.status().as_u16());
                 if !(200..300).contains(&status) {
+                    tracing::warn!(
+                        provider = t.provider,
+                        status,
+                        request_id = id,
+                        kind = if status == 0 { "transport" } else { "http" },
+                        "provider request failed"
+                    );
                     let may_retry = r
                         .as_ref()
-                        .ok()
                         .and_then(|r| r.headers().get("x-should-retry"))
                         .is_none_or(|v| v != "false");
                     if may_retry && matches!(status, 0 | 408 | 409 | 429 | 500..=599) && retries < 2
                     {
                         retries += 1;
-                        sleep(Duration::from_millis(500 * retries)).await;
+                        let delay = retry_delay(
+                            status,
+                            r.as_ref()
+                                .and_then(|r| r.headers().get("retry-after")?.to_str().ok()),
+                            retries,
+                        );
+                        drop(r);
+                        if timeout_at(deadline, sleep(delay)).await.is_err() {
+                            return Outcome::Failed;
+                        }
                         continue;
                     }
                     if status == 400 && turn == 0 && chain.replayed {
                         return Outcome::Rebuild;
                     }
-                    let detail = if let Ok(r) = r {
-                        r.text().await.unwrap_or_default().to_lowercase()
+                    let detail = if let Some(r) = r {
+                        timeout_at(deadline, r.text())
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_default()
+                            .to_lowercase()
                     } else {
                         String::new()
                     };
@@ -175,17 +243,41 @@ impl Providers {
                     return Outcome::Failed;
                 }
                 let mut state = Stream::default();
-                let ok = read(r.unwrap(), nw, &mut state, &text, tx).await.is_ok();
+                let ok = matches!(
+                    timeout_at(deadline, read(r.unwrap(), nw, &mut state, &text, tx)).await,
+                    Ok(Ok(()))
+                );
+                if !ok {
+                    tracing::warn!(
+                        provider = t.provider,
+                        status,
+                        request_id = id,
+                        kind = "interrupted_stream",
+                        "provider stream failed"
+                    );
+                }
                 state.finish(nw);
                 if ok
                     || !state.usage.is_null()
                     || !state.blocks.is_empty()
                     || !state.text.is_empty()
                 {
-                    let (usage, cost) =
-                        Usage::parse(&t.provider, &state.usage, prices(&c.prices, &t.model));
+                    let (usage, cost) = Usage::parse(
+                        &t.provider,
+                        &state.usage,
+                        if t.provider == "anthropic" {
+                            prices(&c.prices, &t.model)
+                        } else {
+                            c.prices.get(&t.model).cloned()
+                        },
+                    );
                     chain.tokens += usage.output as usize;
-                    bill.record(&t.provider, usage, cost);
+                    let known = usage.cost;
+                    bill.record(
+                        &t.provider,
+                        usage,
+                        if ok { cost } else { cost.or(Some(known)) },
+                    );
                 }
                 if ok {
                     break state;
@@ -194,11 +286,16 @@ impl Providers {
                     return Outcome::Failed;
                 }
                 broken = true;
-                sleep(Duration::from_secs(1)).await;
+                if timeout_at(deadline, sleep(Duration::from_secs(1)))
+                    .await
+                    .is_err()
+                {
+                    return Outcome::Failed;
+                }
             };
 
             if stream.stop == "refusal" {
-                return Outcome::Answer("Sorry, I can't help with that request.".into(), false);
+                return Outcome::Notice("Sorry, I can't help with that request.".into());
             }
             web.sources.collect(&stream.blocks, &mut text);
             for b in &stream.blocks {
@@ -215,19 +312,19 @@ impl Providers {
             match stream.stop.as_str() {
                 "end_turn" => {
                     if text.trim().is_empty() {
-                        return Outcome::Answer(
+                        return Outcome::Notice(
                             "Sorry, I couldn't come up with an answer. Please try rephrasing."
                                 .into(),
-                            false,
                         );
                     }
                     chain.search_urls = web.search_urls;
                     return Outcome::Answer(web.sources.finish(&text), reusable);
                 }
                 "max_tokens" => {
-                    return Outcome::Answer(
-                        format!("{text}\n\n_(Answer cut off: it reached the length limit.)_"),
-                        false,
+                    return incomplete(
+                        &mut web,
+                        &text,
+                        "Answer cut off: it reached the length limit.",
                     );
                 }
                 "pause_turn" => pauses += 1,
@@ -235,24 +332,32 @@ impl Providers {
                     let mut results = vec![];
                     let mut used = false;
                     for tool in stream.blocks.iter().filter(|b| b["type"] == "tool_use") {
-                        let mut result = json!({"type":"tool_result","tool_use_id":tool["id"],"content":"Tool unavailable, invalid argument, or budget exhausted.","is_error":true});
-                        if let Some((path, body)) = web.request(&c.tools, tool) {
+                        let mut result = json!({"type":"tool_result","tool_use_id":tool["id"],"content":"Web request failed. Try another source.","is_error":true});
+                        let request = web.request(&c.tools, tool);
+                        if let Ok((path, body)) = request {
+                            if Instant::now() >= deadline {
+                                return Outcome::Failed;
+                            }
                             if !bill.allowed() {
-                                return stopped(text);
+                                return stopped(&mut web, &text);
                             }
                             used = true;
                             tx.send_replace(Frame {
                                 text: text.clone(),
                                 status: wire::status(tool),
                             });
-                            match exa::post(
-                                &self.client,
-                                &self.endpoint("https://api.exa.ai"),
-                                &self.exa,
-                                path,
-                                &body,
+                            match timeout_at(
+                                deadline,
+                                exa::post(
+                                    &self.client,
+                                    &self.endpoint("https://api.exa.ai"),
+                                    &self.exa,
+                                    path,
+                                    &body,
+                                ),
                             )
                             .await
+                            .unwrap_or(Err(0))
                             {
                                 Ok((v, cost)) => {
                                     bill.record(
@@ -265,14 +370,29 @@ impl Providers {
                                         cost,
                                     );
                                     let content = web.results(&c.tools, path, &body, &v);
-                                    if !content.is_empty() {
+                                    if content.is_empty() {
+                                        result["content"] = json!(if path == "search" {
+                                            "No matching search results."
+                                        } else {
+                                            "No readable page content."
+                                        });
+                                    } else {
                                         result["content"] = json!(content);
                                         result["is_error"] = json!(false)
                                     }
                                 }
-                                Err(status) => bill.fault("exa", status),
+                                Err(status) => {
+                                    tracing::warn!(
+                                        provider = "exa",
+                                        status,
+                                        kind = "web_request",
+                                        "web request failed"
+                                    );
+                                    bill.fault("exa", status)
+                                }
                             }
-                        } else {
+                        } else if let Err(reason) = request {
+                            result["content"] = json!(reason);
                             reusable = false
                         }
                         chain.tokens += result.to_string().len().div_ceil(2);
@@ -289,11 +409,10 @@ impl Providers {
                     }
                 }
                 _ => {
-                    return Outcome::Answer(
-                        format!(
-                            "{text}\n\n_(Answer stopped early for an unexpected reason. Ask again to get the rest.)_"
-                        ),
-                        false,
+                    return incomplete(
+                        &mut web,
+                        &text,
+                        "Answer stopped early for an unexpected reason. Ask again to get the rest.",
                     );
                 }
             }
@@ -301,19 +420,22 @@ impl Providers {
                 break;
             }
         }
-        Outcome::Answer(
-            format!(
-                "{text}\n\n_(I stopped here: this needed more web lookups than I can do in one answer.)_"
-            ),
-            false,
+        incomplete(
+            &mut web,
+            &text,
+            "I stopped here: this needed more web lookups than I can do in one answer.",
         )
     }
 }
-fn stopped(text: String) -> Outcome {
-    Outcome::Answer(
-        format!("{text}\n\n_(I stopped here: the spending limit was reached.)_"),
-        false,
-    )
+fn stopped(web: &mut Web, text: &str) -> Outcome {
+    incomplete(web, text, "I stopped here: the spending limit was reached.")
+}
+fn incomplete(web: &mut Web, text: &str, note: &str) -> Outcome {
+    if text.trim().is_empty() {
+        Outcome::Notice(note.into())
+    } else {
+        Outcome::Answer(web.sources.with_note(text, note), false)
+    }
 }
 async fn read(
     mut response: reqwest::Response,
@@ -352,7 +474,13 @@ async fn read(
         state.stop = "end_turn".into()
     }
     anyhow::ensure!(
-        (state.done || nw) && !state.stop.is_empty(),
+        state.done
+            && !state.stop.is_empty()
+            && (!nw
+                || !state.usage.is_null()
+                || !state.text.is_empty()
+                || state.stop == "tool_use"
+                || state.stop == "refusal"),
         "incomplete stream"
     );
     Ok(())

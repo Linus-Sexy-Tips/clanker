@@ -30,15 +30,16 @@ impl Session {
         }
     }
     fn close(&mut self, code: u16) -> Option<u8> {
+        tracing::warn!(close_code = code, kind = "gateway_close", "gateway closed");
         match code {
             4004 => Some(78),
-            4007 | 4009 => {
+            4007 => {
                 self.session.clear();
                 self.seq = None;
                 None
             }
             1002 | 1003 | 4001..=4005 | 4010 | 4011 => Some(70),
-            4000 | 4008 | 4012 | 4013 | 0..=3999 => None,
+            4000 | 4008 | 4009 | 4012 | 4013 | 0..=3999 => None,
             _ => Some(70),
         }
     }
@@ -164,13 +165,13 @@ async fn connection(
                         if let Some(seq) = v["s"].as_u64() { s.seq = Some(seq) }
                         match event {
                             "READY" => {
-                                ensure!(d["user"]["id"] == app.bot, "wrong user");
+                                if d["user"]["id"]!=app.bot {tracing::error!(kind="identity","wrong gateway user");return Ok(Some(78));}
                                 s.session = d["session_id"].as_str()
                                     .context("missing session")?.to_owned();
                             }
                             "RESUMED" if !s.session.is_empty() => {}
                             _ => {
-                                if s.ready { app.dispatch(event, d, tasks) }
+                                if s.ready || !s.session.is_empty() { app.dispatch(event, d, tasks) }
                                 continue
                             }
                         }
@@ -218,3 +219,16 @@ const IGNORED: &[&str] = &[
     "CALL_DELETE",
     "ENTRANCE_SOUND_PLAY",
 ];
+
+#[test]
+fn close_resume_codes() {
+    let mut s = Session {
+        session: "a".into(),
+        seq: Some(2),
+        ready: false,
+    };
+    assert_eq!(s.close(4009), None);
+    assert_eq!(s.hello("", &V::Null)["op"], 6);
+    assert_eq!(s.close(4007), None);
+    assert_eq!(s.hello("", &V::Null)["op"], 2);
+}

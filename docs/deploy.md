@@ -106,7 +106,7 @@ Initialize once in a private terminal without session recording.
 clanker_matrix_setup init
 ```
 
-Save the recovery key offline when it appears. It protects the cross-signing secrets in Matrix secret storage. Restoring room history also needs the local crypto store or a room-key backup. Initialization refuses to overwrite existing state.
+Save the recovery key offline when it appears. It protects the cross-signing secrets in Matrix secret storage. Restoring room history also needs the local crypto store or a room-key backup. If setup stops midway, rerun the same init command with the same account, device, and store. Clanker checks the binding before resuming. It refuses to replace existing secret storage.
 
 ```sh
 clanker_matrix_setup verify
@@ -166,7 +166,7 @@ podman healthcheck run clanker-matrix
 
 Check `help` in an allowed room. The health check reads `/data/heartbeat` and defaults to a maximum age of 120 seconds. Configure `CLANKER_HEARTBEAT_MAX_AGE` in seconds. If you change `health.heartbeat_file`, set `CLANKER_HEARTBEAT_FILE` to match.
 
-Exit 78 prevents automatic restarts. Check config and mounted secrets. Matrix also checks the account and device returned by `/whoami`, the crypto store, and the binding in `/data/matrix/state.db`. Restore missing state before restarting.
+Runtime and I/O errors exit with 70 so systemd can restart the bot. Configuration and identity errors exit with 78 to prevent automatic restarts. Check config and mounted secrets. Matrix also checks the account and device returned by `/whoami`, the crypto store, and the binding in `/data/matrix/state.db`. Restore missing state before restarting.
 
 ### Backups
 

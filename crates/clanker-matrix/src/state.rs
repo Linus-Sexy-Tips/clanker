@@ -11,26 +11,89 @@ pub struct State {
 impl State {
     pub fn open(path: &Path, init: bool) -> Result<Self> {
         let file = if init {
-            std::fs::File::create_new(path)?
+            std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(path)?
         } else {
             std::fs::File::options().read(true).write(true).open(path)?
         };
         file.try_lock()?;
         let db = if init {
             let db = Connection::open(path)?;
-            db.execute_batch("CREATE TABLE binding(user_id TEXT, device_id TEXT, homeserver_url TEXT, fingerprint TEXT, key_backup INTEGER, next_batch TEXT);
- CREATE TABLE rooms(room TEXT PRIMARY KEY, joined INTEGER NOT NULL, peer TEXT);
- CREATE TABLE threads(room TEXT, root TEXT, PRIMARY KEY(room,root));
- CREATE TABLE claims(event TEXT PRIMARY KEY);")?;
+            db.execute_batch("CREATE TABLE IF NOT EXISTS binding(user_id TEXT, device_id TEXT, homeserver_url TEXT, fingerprint TEXT, key_backup INTEGER, next_batch TEXT);
+ CREATE TABLE IF NOT EXISTS rooms(room TEXT PRIMARY KEY, joined INTEGER NOT NULL, peer TEXT);
+ CREATE TABLE IF NOT EXISTS threads(room TEXT, root TEXT, PRIMARY KEY(room,root));
+ CREATE TABLE IF NOT EXISTS claims(event TEXT PRIMARY KEY);")?;
             db
         } else {
             Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
         };
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
+        if !db
+            .prepare("SELECT * FROM claims")?
+            .column_names()
+            .any(|name| name == "claimed_at")
+        {
+            db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE claims ADD COLUMN claimed_at INTEGER; UPDATE claims SET claimed_at=unixepoch(); COMMIT;")?;
+        }
+        db.execute_batch("CREATE INDEX IF NOT EXISTS claims_age ON claims(claimed_at);
+        CREATE TABLE IF NOT EXISTS initializing(slot INTEGER PRIMARY KEY,account TEXT,device TEXT,origin TEXT,backup INTEGER,fingerprint TEXT);")?;
         Ok(Self { db, _lock: file })
     }
-    pub fn bind(&self, m: &Matrix, key: &str) -> Result<()> {
+    pub fn initializing(&self, m: &Matrix) -> Result<bool> {
+        if self
+            .db
+            .query_row("SELECT EXISTS(SELECT 1 FROM binding)", [], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            return Ok(false);
+        }
+        let args = params![m.user_id, m.device_id, m.homeserver_url, m.e2ee.key_backup];
         self.db.execute(
+            "INSERT OR IGNORE INTO initializing VALUES(1,?,?,?,?,NULL)",
+            args,
+        )?;
+        let matches=self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM initializing WHERE account=? AND device=? AND origin=? AND backup=?)",
+            args,|r|r.get::<_,bool>(0)
+        )?;
+        ensure!(
+            matches,
+            clanker_core::Permanent("different pending Matrix identity".into())
+        );
+        Ok(true)
+    }
+    pub fn pending_key(&self) -> Result<Option<String>> {
+        Ok(self.db.query_row(
+            "SELECT fingerprint FROM initializing WHERE slot=1",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn pin(&self, key: &str) -> Result<()> {
+        let updated=self.db.execute(
+            "UPDATE initializing SET fingerprint=?1 WHERE slot=1 AND (fingerprint IS NULL OR fingerprint=?1)",
+            [key]
+        )?;
+        ensure!(
+            updated == 1,
+            clanker_core::Permanent("pending device mismatch".into())
+        );
+        Ok(())
+    }
+    pub fn prune(&self) -> Result<usize> {
+        Ok(self.db.execute(
+            "DELETE FROM claims WHERE claimed_at<unixepoch()-2592000",
+            [],
+        )?)
+    }
+    pub fn bind(&self, m: &Matrix, key: &str) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO binding VALUES(?,?,?,?,?,NULL)",
             params![
                 m.user_id,
@@ -40,6 +103,8 @@ impl State {
                 m.e2ee.key_backup
             ],
         )?;
+        tx.execute("DELETE FROM initializing", [])?;
+        tx.commit()?;
         Ok(())
     }
     pub fn check(&self, m: &Matrix, key: &str) -> Result<()> {
@@ -50,7 +115,7 @@ impl State {
         )?;
         ensure!(
             matched == 1,
-            "wrong account, device, backup mode or crypto store"
+            clanker_core::Permanent("wrong account, device, backup mode or crypto store".into())
         );
         Ok(())
     }
@@ -106,7 +171,7 @@ impl State {
         }
         let inserted = self
             .db
-            .execute("INSERT OR IGNORE INTO claims VALUES(?)", [id])?;
+            .execute("INSERT OR IGNORE INTO claims VALUES(?,unixepoch())", [id])?;
         Ok(!initial && inserted == 1)
     }
 }

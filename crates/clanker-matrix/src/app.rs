@@ -16,9 +16,10 @@ use matrix_sdk::{
     Client, Room, RoomMemberships, RoomState,
     config::{SyncSettings, SyncToken},
     deserialized_responses::{TimelineEventKind, UnableToDecryptReason},
+    room::MessagesOptions,
     ruma::{
         EventId, UserId,
-        api::client::membership::leave_room,
+        api::client::{filter::FilterDefinition, membership::leave_room},
         events::room::{member::MembershipState, power_levels::UserPowerLevel},
         presence::PresenceState,
     },
@@ -29,7 +30,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, mpsc},
+    sync::{Mutex as AsyncMutex, Semaphore, mpsc},
     task::JoinSet,
     time::{Instant, sleep},
 };
@@ -68,11 +69,15 @@ impl App {
         self.engine
             .store
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .policy(&self.engine.settings.config)
     }
     pub async fn direct(&self, room: &Room, user: &str) -> Result<bool> {
-        let peer = self.db.lock().unwrap().peer(room.room_id().as_str())?;
+        let peer = self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peer(room.room_id().as_str())?;
         if let Some(p) = peer {
             if p != user {
                 return Ok(false);
@@ -133,7 +138,10 @@ impl App {
         self.client
             .send(leave_room::v3::Request::new(room.room_id().to_owned()))
             .await?;
-        self.db.lock().unwrap().left(room.room_id().as_str())
+        self.db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .left(room.room_id().as_str())
     }
     async fn invite(&self, room: Room) -> Result<()> {
         let id = room.room_id().as_str();
@@ -151,88 +159,145 @@ impl App {
         let ts = now();
         self.db
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .joined(id, ts, direct.then_some(by.as_str()))?;
         if let Err(e) = room.join().await {
             if room.state() != RoomState::Joined {
-                self.db.lock().unwrap().left(id)?;
+                self.db
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .left(id)?;
             }
             return Err(e.into());
         }
         Ok(())
     }
-    async fn retain_room(&self, room: &Room) -> Result<bool> {
+    pub(crate) async fn retain_room(&self, room: &Room) -> Result<bool> {
         let id = room.room_id().as_str();
         if self.config.rooms.contains_key(id) {
             return Ok(true);
         }
-        let peer = self.db.lock().unwrap().peer(id)?;
+        let peer = self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peer(id)?;
         if peer.is_some() || room.is_direct().await? {
-            let members = room.members(RoomMemberships::ACTIVE).await?;
-            if members.len() == 2
-                && let Some(other) = members.iter().find(|m| m.user_id() != room.own_user_id())
-                && peer
-                    .as_deref()
-                    .is_none_or(|p| p == other.user_id().as_str())
-                && self.direct(room, other.user_id().as_str()).await?
-            {
-                return Ok(true);
-            }
+            // Keep the room joined while DM access is suspended.
+            return Ok(true);
         }
         if self.config.access.leave_unlisted {
             self.leave(room).await?;
         }
         Ok(false)
     }
-    async fn prepare(
+    async fn access(&self, room: &Room, user: &str) -> Result<Option<bool>> {
+        let c = &self.engine.settings.config;
+        let p = self.policy()?;
+        if p.blocked.contains(user) {
+            return Ok(None);
+        }
+        if p.allowed(c, user, None, &[]) && self.allowed(room, user, true).await? {
+            return Ok(Some(true));
+        }
+        if self.allowed(room, user, false).await? {
+            return Ok(Some(false));
+        }
+        Ok(None)
+    }
+    async fn recover(
         self: &Arc<Self>,
         room: &Room,
         mut msg: Message,
         boundary: i64,
     ) -> Result<Option<Job>> {
-        let id = room.room_id().as_str();
-        let m = &self.config;
-        if msg.sender() == m.user_id || msg.time() < boundary {
+        let sender = msg.sender().to_owned();
+        for delay in [0, 1, 3, 6] {
+            sleep(Duration::from_secs(delay)).await;
+            msg = fetch(room, msg.id()).await?;
+            ensure!(msg.sender() == sender, "sender changed");
+            if msg.raw["type"] != "m.room.encrypted" {
+                break;
+            }
+        }
+        if let Some(key) = msg.invalidation(&self.config.user_id) {
+            self.engine
+                .replay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .invalidate(key);
             return Ok(None);
         }
-        if msg.raw["type"] == "m.room.encrypted" {
-            // Room keys can arrive a few syncs after the ciphertext. A
-            // redelivery and a retry use the same durable claim.
-            for delay in [0, 1, 3, 6] {
-                if delay != 0 {
-                    sleep(Duration::from_secs(delay)).await;
-                }
-                msg = fetch(room, msg.id()).await?;
-                if msg.raw["type"] != "m.room.encrypted" {
-                    break;
-                }
-            }
-            if let Some(key) = msg.invalidates() {
-                self.engine.replay.lock().unwrap().invalidate(key);
-                return Ok(None);
-            }
-        }
-        if !msg.regular() {
+        self.prepare(room, msg, boundary).await
+    }
+    pub(crate) async fn prepare(
+        self: &Arc<Self>,
+        room: &Room,
+        msg: Message,
+        boundary: i64,
+    ) -> Result<Option<Job>> {
+        let id = room.room_id().as_str();
+        let m = &self.config;
+        if msg.sender() == m.user_id || msg.time() < boundary || !msg.regular() {
             return Ok(None);
         }
         let user = msg.sender().to_owned();
-        let dm = self.direct(room, &user).await? && self.allowed(room, &user, true).await?;
-        if !dm && !self.allowed(room, &user, false).await? {
-            return Ok(None);
-        }
         let known = if let Some(root) = msg.thread() {
-            self.db.lock().unwrap().known(id, root)?
+            self.db
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .known(id, root)?
         } else {
             false
         };
-        let mut body = msg.addressed(&m.user_id, &m.command_prefix, dm, false, known);
+        let direct = self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peer(id)?
+            .is_some()
+            || room.is_direct().await?;
+        if !direct
+            && !known
+            && msg.parent().is_none()
+            && msg
+                .addressed(&m.user_id, &m.command_prefix, false, false, false, None)
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(dm) = self.access(room, &user).await? else {
+            return Ok(None);
+        };
+        let display = if msg.content()["m.mentions"].is_object() {
+            room.get_member(room.own_user_id())
+                .await?
+                .and_then(|m| m.display_name().map(str::to_owned))
+        } else {
+            None
+        };
+        let mut body = msg.addressed(
+            &m.user_id,
+            &m.command_prefix,
+            dm,
+            false,
+            known,
+            display.as_deref(),
+        );
         if body.is_none()
             && let Some(parent) = msg.parent()
             && let Ok(prev) = fetch(room, parent).await
             && prev.sender() == m.user_id
             && prev.regular()
         {
-            body = msg.addressed(&m.user_id, &m.command_prefix, dm, true, known);
+            body = msg.addressed(
+                &m.user_id,
+                &m.command_prefix,
+                dm,
+                true,
+                known,
+                display.as_deref(),
+            );
         }
         let Some(text) = body else { return Ok(None) };
         let operator = user == m.owner || self.policy()?.admins.contains(&user);
@@ -249,26 +314,18 @@ impl App {
         if !self
             .db
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .claim(msg.id(), msg.time(), boundary, false)?
         {
             return Ok(None);
         }
         let reply = Reply::new(self.clone(), room.clone(), msg, dm, boundary);
-        if !trusted {
-            reply
-                .finish(
-                    "Use a verified, cross-signed device in an encrypted room for this request.",
-                    true,
-                )
-                .await?;
-            return Ok(None);
-        }
         if command.is_some() {
             self.engine.notice(reply.msg.id().into())
         }
         let batch = known && command.is_none();
         Ok(Some(Job {
+            trusted,
             reply,
             turn: Turn {
                 user,
@@ -280,85 +337,113 @@ impl App {
             },
         }))
     }
-    async fn worker(self: Arc<Self>, room: Room, mut rx: mpsc::Receiver<(Message, i64)>) {
+    async fn execute(&self, job: Job) -> Result<()> {
+        if !self
+            .allowed(&job.reply.room, &job.turn.user, job.reply.dm)
+            .await?
+        {
+            return Ok(());
+        }
+        if !job.trusted {
+            if self.engine.due(format!("trust:{}", job.turn.channel), 60) {
+                job.reply.finish("Use a verified, cross-signed device in an encrypted room for this request.",true).await?;
+            }
+            return Ok(());
+        }
+        self.engine.run(&job.reply, job.turn).await
+    }
+    async fn worker(self: Arc<Self>, mut rx: mpsc::Receiver<Job>) {
         let mut queued = None;
         loop {
             let job = if let Some(job) = queued.take() {
                 job
+            } else if let Some(job) = rx.recv().await {
+                job
             } else {
-                let Some((msg, boundary)) = rx.recv().await else {
-                    break;
-                };
-                match self.prepare(&room, msg, boundary).await {
-                    Ok(Some(job)) => job,
-                    Ok(None) => continue,
-                    Err(_) => {
-                        tracing::warn!("message rejected");
-                        continue;
-                    }
-                }
+                break;
             };
             let mut job = job;
             if job.turn.batch {
-                let until = Instant::now() + Duration::from_secs(15);
-                while Instant::now() < until {
-                    let next = tokio::time::timeout_at(
-                        until.min(Instant::now() + Duration::from_secs(3)),
-                        rx.recv(),
-                    )
-                    .await;
-                    let Ok(Some((msg, boundary))) = next else {
+                let first = Instant::now();
+                loop {
+                    let until = clanker_core::batch_deadline(first, Instant::now());
+                    if Instant::now() >= until {
+                        break;
+                    }
+                    let Ok(Some(next)) = tokio::time::timeout_at(until, rx.recv()).await else {
                         break;
                     };
-                    if let Ok(Some(next)) = self.prepare(&room, msg, boundary).await {
-                        if next.turn.batch
-                            && next.turn.user == job.turn.user
-                            && next.reply.msg.thread() == job.reply.msg.thread()
-                        {
-                            job = next
-                        } else {
-                            queued = Some(next);
-                            break;
-                        }
+                    if next.turn.batch
+                        && next.turn.user == job.turn.user
+                        && next.reply.msg.thread() == job.reply.msg.thread()
+                    {
+                        job = next
+                    } else {
+                        queued = Some(next);
+                        break;
                     }
                 }
             }
-            if self
-                .allowed(&room, &job.turn.user, job.reply.dm)
-                .await
-                .unwrap_or(false)
-                && self.engine.run(&job.reply, job.turn).await.is_err()
-            {
-                tracing::warn!("Matrix turn failed")
+            if self.execute(job).await.is_err() {
+                tracing::warn!(kind = "platform", "Matrix turn failed");
             }
         }
     }
-    fn heartbeat(&self) {
-        if std::fs::write(&self.engine.settings.heartbeat, []).is_err() {
-            tracing::warn!("heartbeat unavailable")
+    async fn gap(
+        room: &Room,
+        prev: Option<&str>,
+        since: &str,
+    ) -> Result<Vec<matrix_sdk::deserialized_responses::TimelineEvent>> {
+        let mut from = prev
+            .ok_or_else(|| anyhow::anyhow!("missing pagination token"))?
+            .to_owned();
+        let mut history = vec![];
+        for page_number in 1..=10 {
+            if from == since {
+                break;
+            }
+            let mut options = MessagesOptions::backward().from(from.as_str());
+            options.limit = 100u32.into();
+            options.to = Some(since.into());
+            let page = room.messages(options).await?;
+            history.extend(page.chunk);
+            let Some(end) = page.end else {
+                break;
+            };
+            if end == from || (page_number == 10 && end != since) {
+                tracing::warn!(
+                    kind = "sync_gap",
+                    pages = page_number,
+                    "history backfill ended before the last checkpoint"
+                );
+                break;
+            }
+            from = end;
         }
-        self.engine.sweep();
-        let url = &self.engine.settings.config.health.ping_url;
-        if !url.is_empty() && self.engine.due("ping".into(), 300) {
-            let req = self
-                .client
-                .http_client()
-                .raw()
-                .get(url)
-                .timeout(Duration::from_secs(10));
-            tokio::spawn(async move {
-                let _ = req.send().await;
-            });
-        }
+        history.reverse();
+        Ok(history)
+    }
+    fn queue(self: &Arc<Self>, tasks: &mut JoinSet<()>) -> mpsc::Sender<Job> {
+        let (tx, rx) = mpsc::channel(64);
+        tasks.spawn(self.clone().worker(rx));
+        tx
     }
     pub async fn run(self: Arc<Self>, tasks: &mut JoinSet<()>) -> Result<()> {
-        let mut token = self.db.lock().unwrap().token()?;
+        let mut token = self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .token()?;
         let mut workers = HashMap::new();
         let mut first = true;
+        let waits = Arc::new(Semaphore::new(16));
+        let mut filter = FilterDefinition::default();
+        filter.room.timeline.limit = Some(100u32.into());
         loop {
             while tasks.try_join_next().is_some() {}
             let since = now();
             let opts = SyncSettings::default()
+                .filter(filter.clone().into())
                 .token(
                     token
                         .clone()
@@ -373,11 +458,24 @@ impl App {
                     continue;
                 }
             };
-            self.heartbeat();
+            self.engine
+                .heartbeat(self.client.http_client().raw(), tasks);
+            if self.engine.due("claims".into(), 3600) {
+                self.db
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .prune()?;
+            }
             for id in res.rooms.left.keys() {
-                self.db.lock().unwrap().left(id.as_str())?;
+                self.db
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .left(id.as_str())?;
                 workers.remove(id);
-                self.sends.lock().unwrap().remove(id.as_str());
+                self.sends
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(id.as_str());
             }
             for room in self.client.invited_rooms() {
                 if self.engine.due(format!("invite:{}", room.room_id()), 60) {
@@ -395,72 +493,158 @@ impl App {
                 if !first && update.is_none() {
                     continue;
                 }
-                let boundary = self.db.lock().unwrap().joined(id.as_str(), since, None)?;
+                let boundary = self
+                    .db
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .joined(id.as_str(), since, None)?;
                 if !self.retain_room(&room).await.unwrap_or(false) {
                     continue;
                 }
                 let Some(update) = update else { continue };
-                for event in &update.timeline.events {
+                let gap = if update.timeline.limited
+                    && let Some(since) = token.as_deref()
+                {
+                    Self::gap(&room, update.timeline.prev_batch.as_deref(), since)
+                        .await
+                        .inspect_err(|_| {
+                            tracing::warn!(
+                                kind = "sync_gap",
+                                "backfill failed before sync checkpoint"
+                            )
+                        })?
+                } else {
+                    vec![]
+                };
+                for event in gap.iter().chain(&update.timeline.events) {
                     let Ok(msg) = Message::read(event) else {
                         continue;
                     };
-                    if let Some(key) = msg.invalidates() {
-                        self.engine.replay.lock().unwrap().invalidate(key);
+                    if let Some(key) = msg.invalidation(&self.config.user_id) {
+                        self.engine
+                            .replay
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .invalidate(key);
                         continue;
                     }
                     if token.is_none() {
                         // Suppress even a repeated first-sync event with a future timestamp.
                         self.db
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .claim(msg.id(), msg.time(), boundary, true)?;
                         continue;
                     }
                     if msg.time() < boundary || msg.sender() == self.config.user_id {
                         continue;
                     }
-                    if let TimelineEventKind::UnableToDecrypt { utd_info, .. } = &event.kind {
-                        if matches!(
-                            utd_info.reason,
-                            UnableToDecryptReason::SenderIdentityNotTrusted(_)
-                        ) {
+                    let encrypted = msg.raw["type"] == "m.room.encrypted";
+                    let strict = matches!(&event.kind,TimelineEventKind::UnableToDecrypt{utd_info,..} if matches!(utd_info.reason,UnableToDecryptReason::SenderIdentityNotTrusted(_)));
+                    // A reply without an explicit mention may need a remote parent
+                    // lookup. Keep those lookups off the sync loop too.
+                    let parent_lookup = msg.regular()
+                        && msg.parent().is_some()
+                        && msg
+                            .addressed(
+                                &self.config.user_id,
+                                &self.config.command_prefix,
+                                false,
+                                false,
+                                false,
+                                None,
+                            )
+                            .is_none()
+                        && msg.thread().is_none()
+                        && !room.is_direct().await?;
+                    if encrypted || strict || parent_lookup {
+                        let Ok(Some(dm)) = self.access(&room, msg.sender()).await else {
+                            continue;
+                        };
+                        let Ok(permit) = waits.clone().try_acquire_owned() else {
+                            tracing::warn!(kind = "event_lookup", "event lookup capacity reached");
+                            continue;
+                        };
+                        let app = self.clone();
+                        let room = room.clone();
+                        if strict {
                             if self.engine.due(format!("trust:{id}"), 60) {
-                                let lock = self.lock(&room);
-                                let _guard = lock.lock().await;
-                                let _ = room
-                                    .send_raw(
-                                        "m.room.message",
-                                        crate::render::content(
-                                            "This room requires a cross-signed device.",
-                                            true,
-                                            &clanker_core::V::Null,
-                                            None,
-                                        ),
-                                    )
-                                    .await;
+                                tasks.spawn(async move {
+                                    let _permit = permit;
+                                    let reply = Reply::new(app, room, msg, dm, boundary);
+                                    let _ = reply
+                                        .finish("This room requires a cross-signed device.", true)
+                                        .await;
+                                });
                             }
                             continue;
                         }
-                    } else if !msg.regular() {
+                        let tx = workers
+                            .entry(id.to_owned())
+                            .or_insert_with(|| self.queue(tasks))
+                            .clone();
+                        tasks.spawn(async move {
+                            let _permit = permit;
+                            let result = if encrypted {
+                                app.recover(&room, msg, boundary).await
+                            } else {
+                                app.prepare(&room, msg, boundary).await
+                            };
+                            match result {
+                                Ok(Some(job)) if job.immediate() => {
+                                    let _ = app.execute(job).await;
+                                }
+                                Ok(Some(job)) => enqueue(&tx, job),
+                                Ok(None) => {}
+                                Err(_) => {
+                                    tracing::warn!(kind = "event_lookup", "event lookup failed")
+                                }
+                            }
+                        });
                         continue;
                     }
-                    let tx = workers.entry(id.to_owned()).or_insert_with(|| {
-                        let (tx, rx) = mpsc::channel(64);
-                        tasks.spawn(self.clone().worker(room.clone(), rx));
-                        tx
-                    });
-                    if tx.try_send((msg, boundary)).is_err() {
-                        tracing::warn!("room queue full")
+                    match self.prepare(&room, msg, boundary).await {
+                        Ok(Some(job)) if job.immediate() => {
+                            let app = self.clone();
+                            tasks.spawn(async move {
+                                if app.execute(job).await.is_err() {
+                                    tracing::warn!(kind = "command", "Matrix command failed");
+                                }
+                            });
+                        }
+                        Ok(Some(job)) => enqueue(
+                            workers
+                                .entry(id.to_owned())
+                                .or_insert_with(|| self.queue(tasks)),
+                            job,
+                        ),
+                        Ok(None) => {}
+                        Err(_) => tracing::warn!(kind = "prepare", "Matrix event rejected"),
                     }
                 }
             }
             first = false;
-            self.db.lock().unwrap().advance(&res.next_batch)?;
+            self.db
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .advance(&res.next_batch)?;
             token = Some(res.next_batch);
         }
     }
 }
-struct Job {
+fn enqueue(tx: &mpsc::Sender<Job>, job: Job) {
+    if tx.try_send(job).is_err() {
+        tracing::warn!(kind = "overload", "Matrix room queue full");
+    }
+}
+pub(crate) struct Job {
+    trusted: bool,
     reply: Reply,
     turn: Turn,
+}
+
+impl Job {
+    pub(crate) fn immediate(&self) -> bool {
+        !self.trusted || self.turn.command.is_some()
+    }
 }

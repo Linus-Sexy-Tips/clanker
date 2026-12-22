@@ -13,7 +13,6 @@ use reqwest::Method;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, atomic::AtomicBool},
-    time::Duration,
 };
 use tokio::{
     sync::watch,
@@ -29,9 +28,12 @@ pub struct Channel {
     pub guild: String,
     pub kind: u64,
 }
+type Starter = (Instant, Arc<tokio::sync::OnceCell<Option<V>>>);
 #[derive(Default)]
 pub struct State {
     pub channels: HashMap<String, Channel>,
+    starters: HashMap<String, Starter>,
+    thread_info: HashMap<String, Arc<tokio::sync::OnceCell<Channel>>>,
     pub guilds: HashMap<String, String>,
     members: HashMap<(String, String), (Instant, Vec<String>)>,
     seen: HashMap<String, Instant>,
@@ -95,34 +97,100 @@ impl App {
         )
     }
     pub fn heartbeat(self: &Arc<Self>, tasks: &mut JoinSet<()>) {
-        if std::fs::write(&self.engine.settings.heartbeat, []).is_err() {
-            tracing::warn!("heartbeat write failed")
-        }
-        self.engine.sweep();
+        self.engine.heartbeat(&self.rest.client, tasks);
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state
                 .members
                 .retain(|_, (t, _)| t.elapsed().as_secs() < 300);
             state.seen.retain(|_, t| t.elapsed().as_secs() < 600);
         }
-        let url = &self.engine.settings.config.health.ping_url;
-        if !url.is_empty() && self.engine.due("ping".into(), 300) {
-            let request = self.rest.client.get(url).timeout(Duration::from_secs(10));
-            tasks.spawn(async move {
-                let _ = request.send().await;
-            });
-        }
+    }
+    async fn thread_info(&self, ch: &str, guild: &str) -> Result<Channel> {
+        let cell = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.thread_info.len() >= 1024 {
+                state.thread_info.clear();
+            }
+            state.thread_info.entry(ch.into()).or_default().clone()
+        };
+        let channel = cell
+            .get_or_try_init(|| async {
+                ensure!(
+                    !limited(
+                        &mut self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .lookups,
+                        30,
+                        60
+                    ),
+                    "thread lookup limit"
+                );
+                let v = self.rest.get(&format!("/channels/{ch}")).await?;
+                ensure!(v["id"] == ch && v["guild_id"] == guild, "invalid thread");
+                self.remember(&v, guild);
+                self.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .channels
+                    .get(ch)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing thread"))
+            })
+            .await?;
+        Ok(channel.clone())
+    }
+    pub async fn starter(&self, ch: &str, parent: &str) -> Result<Option<V>> {
+        let cell = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.starters.len() >= 1024 && !state.starters.contains_key(ch) {
+                state.starters.clear();
+            }
+            let cached = state
+                .starters
+                .entry(ch.into())
+                .or_insert_with(|| (Instant::now(), Default::default()));
+            if cached.0.elapsed().as_secs() >= 300 {
+                *cached = (Instant::now(), Default::default());
+            }
+            cached.1.clone()
+        };
+        let value = cell
+            .get_or_try_init(|| async {
+                if !parent.is_empty()
+                    && let Some(msg) = self.message(parent, ch).await?
+                {
+                    return Ok::<_, anyhow::Error>(Some(msg));
+                }
+                Ok(self.messages(ch, 1, true).await?.into_iter().next())
+            })
+            .await?;
+        Ok(value.clone())
     }
     pub fn remember(&self, d: &V, guild: &str) {
         let key = string(&d["id"]);
         if !id(key) {
             return;
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if st.channels.len() >= 50000 {
             st.channels.clear()
         }
+        st.thread_info.remove(key);
         let c = st.channels.entry(key.into()).or_default();
         if !guild.is_empty() {
             c.guild = guild.into()
@@ -153,28 +221,51 @@ impl App {
         {
             return;
         }
-        let name = plain(
+        let mut name = plain(
             d["properties"]["name"]
                 .as_str()
                 .unwrap_or(string(&d["name"])),
         );
         let app = self.clone();
         tasks.spawn(async move {
+            if !group
+                && name.is_empty()
+                && let Ok(g) = app.rest.get(&format!("/guilds/{k}")).await
+            {
+                name = plain(
+                    g["properties"]["name"]
+                        .as_str()
+                        .unwrap_or(string(&g["name"])),
+                );
+            }
+            let kind = if group {
+                "group DM"
+            } else {
+                "unlisted community"
+            };
             let path = if group {
                 format!("/channels/{k}")
             } else {
                 format!("/users/@me/guilds/{k}")
             };
             if app.rest.call(Method::DELETE, &path, V::Null).await.is_ok()
-                && !group
-                && !limited(&mut app.state.lock().unwrap().leaves, 3, 3600)
+                && !limited(
+                    &mut app
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .leaves,
+                    3,
+                    3600,
+                )
             {
                 let _ = app
                     .rest
                     .dm(
+                        &app.engine,
                         &app.engine.settings.config.owner_id,
                         &format!(
-                            "Left unlisted community {} ({k}).",
+                            "Left {kind} {} ({k}).",
                             clanker_core::render::cut(&name, 128)
                         ),
                     )
@@ -188,8 +279,13 @@ impl App {
         match event {
             "READY" => {
                 {
-                    let mut st = self.state.lock().unwrap();
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     st.channels.clear();
+                    st.starters.clear();
+                    st.thread_info.clear();
                     st.guilds.clear();
                     st.members.clear();
                 }
@@ -213,7 +309,7 @@ impl App {
                 if let Some(name) = d["properties"]["name"].as_str().or(d["name"].as_str()) {
                     self.state
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .guilds
                         .insert(guild.into(), name.into());
                 }
@@ -228,8 +324,11 @@ impl App {
                     });
                 }
             }
-            "GUILD_DELETE" => {
-                let mut st = self.state.lock().unwrap();
+            "GUILD_DELETE" if d["unavailable"] != true => {
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 st.guilds.remove(guild);
                 st.channels.retain(|_, c| c.guild != guild);
                 st.members.retain(|(g, _), _| g != guild);
@@ -243,7 +342,7 @@ impl App {
             "CHANNEL_DELETE" | "THREAD_DELETE" => self
                 .state
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .channels
                 .retain(|k, c| k != key && c.parent != key),
             "GUILD_MEMBER_UPDATE" | "GUILD_MEMBER_REMOVE" => {
@@ -261,8 +360,36 @@ impl App {
                 }
             }
             "MESSAGE_DELETE" | "MESSAGE_UPDATE" | "MESSAGE_DELETE_BULK" => {
-                let mut cache = self.engine.replay.lock().unwrap();
-                cache.invalidate(key);
+                if event == "MESSAGE_UPDATE" && d["author"]["id"] == self.bot {
+                    return;
+                }
+                {
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for mid in std::iter::once(key).chain(array(&d["ids"]).iter().map(string)) {
+                        st.starters.remove(mid);
+                        let channel = string(&d["channel_id"]);
+                        if st
+                            .starters
+                            .get(channel)
+                            .and_then(|(_, c)| c.get())
+                            .and_then(Option::as_ref)
+                            .is_some_and(|v| v["id"] == mid)
+                        {
+                            st.starters.remove(channel);
+                        }
+                    }
+                }
+                let mut cache = self
+                    .engine
+                    .replay
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !key.is_empty() {
+                    cache.invalidate(key);
+                }
                 for i in array(&d["ids"]) {
                     cache.invalidate(string(i))
                 }
@@ -286,10 +413,26 @@ impl App {
                 {
                     return;
                 }
+                if d["guild_id"].is_string()
+                    && !string(&d["content"]).contains("<@")
+                    && d["referenced_message"]["author"]["id"] != self.bot
+                {
+                    let kind = d["channel_type"].as_u64().or_else(|| {
+                        self.state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .channels
+                            .get(string(&d["channel_id"]))
+                            .map(|c| c.kind)
+                    });
+                    if !matches!(kind, Some(10..=12)) {
+                        return;
+                    }
+                }
                 if self
                     .state
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .seen
                     .insert(key.into(), Instant::now())
                     .is_some()
@@ -311,7 +454,10 @@ impl App {
         }
     }
     fn cache_member(&self, g: &str, user: &str, roles: Vec<String>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if st.members.len() >= 10000 {
             st.members.clear()
         }
@@ -320,7 +466,12 @@ impl App {
     }
     pub async fn member(&self, g: &str, user: &str) -> Vec<String> {
         let key = (g.to_owned(), user.to_owned());
-        if let Some((t, r)) = self.state.lock().unwrap().members.get(&key)
+        if let Some((t, r)) = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .members
+            .get(&key)
             && t.elapsed().as_secs() < 300
         {
             return r.clone();
@@ -330,7 +481,12 @@ impl App {
             return vec![];
         };
         let r = roles(&v["roles"]);
-        if let Some((t, new)) = self.state.lock().unwrap().members.get(&key)
+        if let Some((t, new)) = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .members
+            .get(&key)
             && *t >= start
         {
             return new.clone();
@@ -346,7 +502,7 @@ impl App {
         let mut channel = self
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .channels
             .get(&ch)
             .cloned()
@@ -357,10 +513,6 @@ impl App {
         if guild.is_none()
             && !(dm && (c.dms.enabled || user == c.owner_id) || kind == 3 && c.dms.groups)
         {
-            return Ok(());
-        }
-        let policy = self.engine.store.lock().unwrap().policy(c)?;
-        if policy.blocked.contains(&user) && user != c.owner_id {
             return Ok(());
         }
         let bot_roles = if let Some(g) = &guild
@@ -380,9 +532,18 @@ impl App {
                     .engine
                     .notices
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .contains_key(string(&reference["id"])));
         if !thread && !addressed {
+            return Ok(());
+        }
+        let policy = self
+            .engine
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .policy(c)?;
+        if policy.blocked.contains(&user) && user != c.owner_id {
             return Ok(());
         }
         let mut roles = vec![];
@@ -402,20 +563,13 @@ impl App {
         if let Some(g) = &guild {
             let group = &c.guilds[g];
             if thread && channel.parent.is_empty() {
-                if limited(&mut self.state.lock().unwrap().lookups, 30, 60) {
-                    return Ok(());
+                match self.thread_info(&ch, g).await {
+                    Ok(info) => channel = info,
+                    Err(_)
+                        if addressed
+                            && (group.channels.is_empty() || group.channels.contains(&ch)) => {}
+                    Err(e) => return Err(e),
                 }
-                let v = self.rest.get(&format!("/channels/{ch}")).await?;
-                ensure!(v["id"] == ch && v["guild_id"] == *g, "invalid thread");
-                self.remember(&v, g);
-                channel = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .channels
-                    .get(&ch)
-                    .cloned()
-                    .unwrap_or_default()
             }
             if !channel.guild.is_empty() && channel.guild != *g
                 || !group.channels.is_empty()
@@ -425,17 +579,15 @@ impl App {
                 return Ok(());
             }
             if thread {
-                if !channel.parent.is_empty() {
-                    starter = self.message(&channel.parent, &ch).await?
-                }
-                if starter.is_none() {
-                    starter = self.messages(&ch, 1, true).await?.into_iter().next()
-                }
+                starter = match self.starter(&ch, &channel.parent).await {
+                    Err(_) if addressed => None,
+                    result => result?,
+                };
                 batch = channel.owner == self.bot
                     || starter
                         .as_ref()
                         .is_some_and(|v| v["author"]["id"] == self.bot);
-                if !batch && body == stripped {
+                if !batch && !addressed {
                     return Ok(());
                 }
             }
@@ -455,7 +607,10 @@ impl App {
         let reply = Reply::new(self.clone(), msg, starter, thread, batch);
         if batch && command.is_none() {
             let start = {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let start = !st.batches.contains_key(&ch);
                 let q = st.batches.entry(ch.clone()).or_default();
                 let now = Instant::now();
@@ -507,15 +662,17 @@ impl App {
     async fn drain(&self, ch: &str) {
         loop {
             let next = {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let q = st.batches.get_mut(ch).unwrap();
                 let Some(job) = q.front() else {
                     st.inserted.remove(ch);
                     st.batches.remove(ch);
                     break;
                 };
-                let when =
-                    (job.first + Duration::from_secs(15)).min(job.last + Duration::from_secs(3));
+                let when = clanker_core::batch_deadline(job.first, job.last);
                 if when > Instant::now() {
                     Err(when)
                 } else {

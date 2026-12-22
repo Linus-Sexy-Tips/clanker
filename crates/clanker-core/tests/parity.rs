@@ -303,11 +303,11 @@ fn exa_domain_and_provenance() {
         ("https://model.example", false),
         ("https://page.example", false),
         ("https://human.example/path#section", true),
-        ("https://human.example/path", false),
+        ("https://human.example/path", true),
     ] {
         assert_eq!(
             web.request(&tools, &json!({"name":"web_fetch","input":{"url":url}}))
-                .is_some(),
+                .is_ok(),
             ok
         )
     }
@@ -343,4 +343,187 @@ fn anthropic_citation_and_document_index() {
         s.finish(&text),
         "yes [1]\n\n**Sources**\n1. [Doc](<https://example.org/>)"
     );
+}
+
+#[test]
+fn default_personality_matches_v091() {
+    let s = load("");
+    assert_eq!(
+        s.personality,
+        "- Write for a chat window: short, direct and conversational. Lead with the answer. Expand only when the question needs it or someone asks for detail.\n- If a question is ambiguous, answer the most likely reading and mention the assumption briefly, instead of asking several clarifying questions.\n- If you don't know something and can't find it, say so."
+    );
+    assert!(s.tier(false, None).system.ends_with(&s.personality));
+}
+#[test]
+fn path_errors_exclude_values() {
+    for (extra, key) in [
+        ("[limits]\nmax_queue=257", "limits.max_queue"),
+        ("[tools.web_fetch]\nmax_uses=11", "tools.web_fetch.max_uses"),
+        ("[model]\nmax_tokens='sensitive'", "model.max_tokens"),
+        ("[pro]\nunknown=true", "pro.unknown"),
+        (
+            "[[limits.overrides]]\nuser='no'\nuser_daily_usd=3",
+            "limits.overrides[0].user",
+        ),
+    ] {
+        let e = Settings::parse(&format!("owner_id='1'\n{extra}"), Path::new("."))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains(key) && !e.contains("sensitive"), "{e}");
+    }
+}
+#[test]
+fn token_rates_require_explicit_fallback() {
+    let rates = prices(&Default::default(), "claude-sonnet-5-5");
+    for (provider, usage) in [
+        (
+            "opencode-go",
+            json!({"opencode":{"tokens":{"input":1,"output":2}}}),
+        ),
+        ("opencode-zen", json!({"input_tokens":1,"output_tokens":2})),
+        (
+            "neuralwatt",
+            json!({"prompt_tokens":1,"completion_tokens":2}),
+        ),
+    ] {
+        assert_eq!(Usage::parse(provider, &usage, None).1, None);
+        assert_eq!(Usage::parse(provider, &usage, rates.clone()).1, Some(22));
+    }
+}
+#[test]
+fn late_cache_put_does_not_revive_deleted_input_or_output() {
+    let c = Cache::default();
+    for id in ["question", "answer"] {
+        let mut r = Replay::default();
+        r.invalidate(id);
+        r.put(
+            &c,
+            Chain {
+                ids: vec!["question".into()],
+                ..Default::default()
+            },
+            vec!["answer".into()],
+            "fp".into(),
+        );
+        assert!(r.get(&c, "answer", "fp").is_none());
+    }
+}
+#[test]
+fn punctuation_domain_policy_budget_and_fetch_citations() {
+    let mut tools = load("[tools]\nprovider='exa'\n[tools.web_fetch]\ncitations=false")
+        .config
+        .tools;
+    let mut web = Web::new(
+        &[
+            json!({"role":"user","content":[{"type":"text","text":"HTTPS://a.example/a? https://a.example/b: (https://a.example/c). [https://a.example/d](https://a.example/e) <https://a.example/f>"}]}),
+        ],
+        &[],
+        1,
+        6,
+    );
+    assert!(
+        web.request(&tools, &json!({"name":"web_search","input":{"query":" "}}))
+            .is_err()
+    );
+    assert_eq!(web.search, 1);
+    let fetch =
+        |s: &str| json!({"name":"web_fetch","input":{"url":format!("https://a.example/{s}")}});
+    assert!(
+        web.request(&tools, &fetch("unknown"))
+            .unwrap_err()
+            .contains("exact URL")
+    );
+    assert_eq!(web.fetch, 6);
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        web.request(&tools, &fetch(name)).unwrap();
+    }
+    assert!(
+        web.request(&tools, &fetch("a"))
+            .unwrap_err()
+            .contains("remaining")
+    );
+    let content = web.results(
+        &tools,
+        "contents",
+        &json!({}),
+        &json!({"results":[{"url":"https://a.example/a","text":"page"}]}),
+    );
+    assert!(!content.contains("[1]"));
+    assert_eq!(web.sources.finish("answer"), "answer");
+    tools
+        .web_fetch
+        .blocked_domains
+        .push("a.example/private".into());
+    assert!(
+        valid(
+            "https://a.example/%2570rivate/a",
+            &[],
+            &tools.web_fetch.blocked_domains
+        )
+        .is_none()
+    );
+}
+#[test]
+fn incomplete_citations_and_overflow_do_not_alias() {
+    let mut sources = Sources::default();
+    for i in 1..=11 {
+        sources.add(&format!("https://s.example/{i}"), &format!("link{i}"));
+    }
+    let text = sources.with_note(
+        "[11] [2] [3] [4] [5] [6] [7] [8] [9] [10] [1]\n\x60\x60\x60\x60rs\nx",
+        "cut",
+    );
+    assert!(text.contains("x\n\x60\x60\x60\x60\n\n_(cut)_\n\n**Sources**"));
+    assert_eq!(text.matches("[1]").count(), 1);
+    assert!(text.contains("1. [link11]") && !text.contains("[link1]"));
+}
+#[test]
+fn fence_width_and_single_line_blocks() {
+    let input = format!(
+        "\x60\x60\x60x\x60\x60\x60\n{}\n\x60\x60\x60\x60rs\n{}\n\x60\x60\x60\x60",
+        "a".repeat(65),
+        "🙂".repeat(100)
+    );
+    let parts = split(&input, 40);
+    assert_eq!(parts.join("").matches('🙂').count(), 100);
+    assert!(parts.iter().all(|p| units(p) <= 40));
+    assert_eq!(parts.join("").matches("\x60\x60\x60x").count(), 1);
+    assert!(
+        parts
+            .iter()
+            .filter(|p| p.contains('🙂'))
+            .all(|p| p.ends_with("\x60\x60\x60\x60"))
+    );
+}
+#[test]
+fn role_grants_do_not_imply_dm_and_usage_names_reset() {
+    let s = load("[guilds.7]\nroles=['3']");
+    let db = Store::open(":memory:").unwrap();
+    let run = |user: &str, k: &str| {
+        execute(&s, &db, user, &["3".into()], Command::Basic(k.into()), "")
+            .unwrap()
+            .text
+    };
+    assert!(!run("2", "help").contains("DM me"));
+    assert!(run("1", "access").contains("<@&3>"));
+    assert!(run("1", "usage").contains("Monthly reset"));
+    assert!(run("1", "help").contains("DM me"));
+}
+#[test]
+fn shared_burst_window_and_image_limits() {
+    let t = tokio::time::Instant::now();
+    for (last, expected) in [(0, 3), (14, 15)] {
+        assert_eq!(
+            clanker_core::batch_deadline(t, t + Duration::from_secs(last)),
+            t + Duration::from_secs(expected)
+        );
+    }
+    assert!(!clanker_core::image::supported(
+        "image/jpeg",
+        &json!(10),
+        &json!(1),
+        &json!(1),
+        0
+    ));
 }

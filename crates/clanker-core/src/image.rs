@@ -33,3 +33,17 @@ pub fn block(data: Vec<u8>) -> Result<(V, usize)> {
         patches(w, h),
     ))
 }
+
+pub fn supported(mime: &str, size: &V, width: &V, height: &V, count: usize) -> bool {
+    count > 0
+        && matches!(
+            mime.split(';').next(),
+            Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+        )
+        && size
+            .as_u64()
+            .is_some_and(|n| n > 0 && n <= limit(count) as u64)
+        && [width, height]
+            .iter()
+            .all(|v| v.as_u64().unwrap_or(0) <= 8000)
+}

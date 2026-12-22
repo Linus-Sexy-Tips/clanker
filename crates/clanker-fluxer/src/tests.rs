@@ -37,7 +37,7 @@ async fn rest_limits_nonces_and_mentions() {
     assert_eq!(b[0], b[1]);
     assert_ne!(b[1]["nonce"], b[2]["nonce"]);
     assert_eq!(string(&b[0]["nonce"]).len(), 32);
-    assert!(raw[3].starts_with("PATCH /channels/2/messages/10 "));
+    assert!(raw[3].starts_with("PATCH /v1/channels/2/messages/10 "));
     for (i, body) in b.iter().enumerate() {
         assert_eq!(body["flags"], 4);
         assert_eq!(
@@ -81,7 +81,7 @@ use clanker_core::{
 };
 fn app(base: &str) -> std::sync::Arc<App> {
     let s = Settings::parse(
-        "owner_id='1'\n[guilds.7]\neveryone=true\nchannels=['8']\n[context]\nmax_images=0",
+        "owner_id='1'\n[dms]\ngroups=false\n[guilds.7]\neveryone=true\nchannels=['8']\n[context]\nmax_images=0",
         std::path::Path::new("."),
     )
     .unwrap();
@@ -137,8 +137,8 @@ async fn long_reply_moves_to_question_thread_and_stops_ping() {
     );
     r.finish(&"x".repeat(501), false).await.unwrap();
     let requests = job.await.unwrap();
-    assert!(requests[0].starts_with("POST /channels/8/messages/11/threads "));
-    assert!(requests[1].starts_with("POST /channels/11/messages "));
+    assert!(requests[0].starts_with("POST /v1/channels/8/messages/11/threads "));
+    assert!(requests[1].starts_with("POST /v1/channels/11/messages "));
     let body = http::body(&requests[1]);
     assert!(body["message_reference"].is_null());
     assert_eq!(body["allowed_mentions"]["replied_user"], false);
@@ -231,7 +231,7 @@ async fn new_thread_parent_checked_before_any_history() {
     let mut tasks = tokio::task::JoinSet::new();
     app.dispatch("MESSAGE_CREATE",&json!({"channel_id":"10","channel_type":11,"guild_id":"7","id":"12","type":0,"author":{"id":"1"},"member":{"roles":[]},"content":"<@9> usage"}),&mut tasks);
     tasks.join_next().await.unwrap().unwrap();
-    assert!(job.await.unwrap()[0].starts_with("GET /channels/10 "));
+    assert!(job.await.unwrap()[0].starts_with("GET /v1/channels/10 "));
     assert!(app.engine.due("user:1".into(), 5))
 }
 #[test]
@@ -243,4 +243,135 @@ fn image_metadata_counts_patches_and_rejects_oversized_input() {
     a["width"] = json!(1000);
     a["size"] = json!(5 * 1024 * 1024 + 1);
     assert_eq!(crate::media::estimated(&a, 4), None);
+}
+
+#[tokio::test]
+async fn edits_retry_then_skip_deleted_and_finish_tail() {
+    let (base, http) = http::serve(vec![
+        (200, json!({"id":"20"}).to_string()),
+        (200, json!({"id":"21"}).to_string()),
+        (500, "{}".into()),
+        (404, "{}".into()),
+        (200, "{}".into()),
+    ])
+    .await;
+    let r = Reply::new(
+        app(&base),
+        json!({"id":"1","channel_id":"8"}),
+        None,
+        false,
+        false,
+    );
+    r.finish(&"a".repeat(4500), false).await.unwrap();
+    r.finish(&"b".repeat(4500), false).await.unwrap();
+    let req = http.await.unwrap();
+    assert_eq!(req[2], req[3]);
+    assert!(req[4].starts_with("PATCH /v1/channels/8/messages/21"));
+}
+#[tokio::test]
+async fn short_answers_with_sources_and_notices_stay_in_channel() {
+    for notice in [true, false] {
+        let (base, http) = http::serve(vec![(200, json!({"id":"20"}).to_string())]).await;
+        let r = Reply::new(
+            app(&base),
+            json!({"id":"1","channel_id":"8","guild_id":"7"}),
+            None,
+            false,
+            false,
+        );
+        let text = if notice {
+            "x".repeat(600)
+        } else {
+            format!(
+                "yes\n\n**Sources**\n1. [{}](<https://a.example/>)",
+                "x".repeat(600)
+            )
+        };
+        r.finish(&text, notice).await.unwrap();
+        assert!(http.await.unwrap()[0].starts_with("POST /v1/channels/8/messages "));
+    }
+}
+#[tokio::test]
+async fn thread_lookups_coalesce_and_outages_preserve_cache() {
+    let starter = json!({"id":"10","channel_id":"8","author":{"id":"1"}});
+    let (base, http) = http::serve(vec![(200, starter.to_string())]).await;
+    let a = app(&format!("{base}/v1/"));
+    a.remember(&json!({"id":"10","parent_id":"8","type":11}), "7");
+    let mut tasks = tokio::task::JoinSet::new();
+    a.dispatch(
+        "GUILD_DELETE",
+        &json!({"id":"7","unavailable":true}),
+        &mut tasks,
+    );
+    assert!(a.state.lock().unwrap().channels.contains_key("10"));
+    let (x, y) = tokio::join!(a.starter("10", "8"), a.starter("10", "8"));
+    assert_eq!(x.unwrap(), Some(starter.clone()));
+    assert_eq!(y.unwrap(), Some(starter));
+    assert!(http.await.unwrap()[0].starts_with("GET /v1/channels/8/messages/10 "));
+}
+#[tokio::test]
+async fn group_leave_alert_is_a_notice() {
+    let (base, http) = http::serve(vec![
+        (204, "".into()),
+        (200, json!({"id":"2"}).to_string()),
+        (200, json!({"id":"3"}).to_string()),
+    ])
+    .await;
+    let a = app(&base);
+    let mut tasks = tokio::task::JoinSet::new();
+    a.dispatch("CHANNEL_CREATE", &json!({"id":"70","type":3}), &mut tasks);
+    tasks.join_next().await.unwrap().unwrap();
+    assert!(
+        http::body(&http.await.unwrap()[2])["content"]
+            .as_str()
+            .unwrap()
+            .contains("group DM")
+    );
+    assert!(a.engine.notices.lock().unwrap().contains_key("3"));
+}
+#[tokio::test]
+async fn startup_leave_fetches_missing_community_name() {
+    let (base, http) = http::serve(vec![
+        (200, json!({"name":"Examples"}).to_string()),
+        (204, "".into()),
+        (200, json!({"id":"2"}).to_string()),
+        (200, json!({"id":"3"}).to_string()),
+    ])
+    .await;
+    let a = app(&base);
+    let mut tasks = tokio::task::JoinSet::new();
+    a.dispatch("READY", &json!({"guilds":[{"id":"70"}]}), &mut tasks);
+    tasks.join_next().await.unwrap().unwrap();
+    assert!(
+        http::body(&http.await.unwrap()[3])["content"]
+            .as_str()
+            .unwrap()
+            .contains("Examples")
+    );
+}
+#[tokio::test]
+async fn bot_edit_echo_does_not_evict_but_delete_does() {
+    let a = app("http://127.0.0.1:1");
+    let mut tasks = tokio::task::JoinSet::new();
+    let c = &a.engine.settings.config.cache;
+    a.engine
+        .replay
+        .lock()
+        .unwrap()
+        .put(c, Default::default(), vec!["11".into()], "x".into());
+    let event = json!({"id":"11","author":{"id":"9"}});
+    a.dispatch("MESSAGE_UPDATE", &event, &mut tasks);
+    assert!(a.engine.replay.lock().unwrap().get(c, "11", "x").is_some());
+    a.dispatch("MESSAGE_DELETE", &event, &mut tasks);
+    assert!(a.engine.replay.lock().unwrap().get(c, "11", "x").is_none());
+}
+#[tokio::test]
+async fn chatter_skips_locked_ledger() {
+    let a = app("http://127.0.0.1:1");
+    let guard = a.engine.store.lock().unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    a.dispatch("MESSAGE_CREATE",&json!({"id":"20","channel_id":"8","guild_id":"7","author":{"id":"1"},"type":0,"content":"hello"}),&mut tasks);
+    assert!(tasks.is_empty());
+    drop(guard);
+    assert!(a.engine.due("user:1".into(), 60));
 }

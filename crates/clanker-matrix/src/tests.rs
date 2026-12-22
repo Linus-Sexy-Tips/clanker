@@ -156,7 +156,7 @@ fn room_grants_round_trip_and_help_discloses_providers() {
 }
 #[test]
 fn triggers_and_fallbacks() {
-    let addressed = |m: &Message| m.addressed(BOT, "!clanker", false, false, false);
+    let addressed = |m: &Message| m.addressed(BOT, "!clanker", false, false, false, None);
     for body in ["!clanker help", "@clanker:example.org: help"] {
         assert_eq!(addressed(&message(body)).as_deref(), Some("help"))
     }
@@ -164,8 +164,8 @@ fn triggers_and_fallbacks() {
         assert!(addressed(&message(body)).is_none())
     }
     let mut m = message("hi");
-    assert!(m.addressed(BOT, "!", false, true, false).is_some());
-    assert!(m.addressed(BOT, "!", false, false, true).is_some());
+    assert!(m.addressed(BOT, "!", false, true, false, None).is_some());
+    assert!(m.addressed(BOT, "!", false, false, true, None).is_some());
     m.raw["content"]["m.mentions"] = json!({"user_ids":[BOT]});
     assert!(addressed(&m).is_some());
     m.raw["content"]["m.mentions"] = json!({});
@@ -370,18 +370,30 @@ async fn classic_sync_suppresses_history_and_updates_empty_heartbeat() -> anyhow
                     let mut old = message("!clanker help").raw;
                     old["origin_server_ts"] = json!(now());
                     json!({"next_batch":"a","rooms":{"join":{(ROOM):{
-                        "state":{"events":[member(BOT,"$bot"),member(OWNER,"$owner")]},
+                        "state":{"events":[member(BOT,"$bot"),member(OWNER,"$owner"),member("@third:example.org","$third")]},
                         "timeline":{"events":[old]}
                     }}}})
                 } else if n == 2 {
-                    assert!(line.contains("since=a"));
+                    assert!(line.contains("since=a") && line.contains("filter=") && line.contains("timeline"));
                     std::fs::remove_file(&check).unwrap();
-                    json!({"next_batch":"b"})
+                    let chatter=(0..80).map(|i|{
+                        let mut msg=message("ordinary chatter").raw;
+                        msg["origin_server_ts"]=json!(now());
+                        msg["event_id"]=json!(format!("$chatter{i}"));
+                        msg
+                    }).collect::<Vec<_>>();
+                    json!({"next_batch":"b","rooms":{"join":{(ROOM):{"timeline":{"limited":true,"prev_batch":"page","events":chatter}}}}})
                 } else {
                     assert!(line.contains("since=b"));
                     done.send(()).await.unwrap();
-                    break;
+                    continue;
                 }
+            }else if line.contains("/members"){
+                let joined=[BOT,OWNER,"@third:example.org"].map(|user|json!({"type":"m.room.member","sender":user,"event_id":format!("$member{user}"),"origin_server_ts":now(),"state_key":user,"content":{"membership":"join"}}));
+                json!({"chunk":joined})
+            } else if line.contains("/messages?"){
+                assert!(line.contains("from=page")&&line.contains("to=a"));
+                json!({"start":"page","end":"a","chunk":[]})
             } else if line.contains("/keys/upload") {
                 json!({"one_time_key_counts":{"signed_curve25519":50}})
             } else if line.contains("/keys/query") {
@@ -416,7 +428,7 @@ async fn classic_sync_suppresses_history_and_updates_empty_heartbeat() -> anyhow
         })
         .await?;
     let providers = Providers::with_secrets(&s.config, |_| Ok("fixture".into()))?;
-    let app = Arc::new(app::App {
+    let mut app = Arc::new(app::App {
         engine: Engine::new(s, Store::open(":memory:")?, providers),
         config: m,
         db: Mutex::new(db),
@@ -431,15 +443,216 @@ async fn classic_sync_suppresses_history_and_updates_empty_heartbeat() -> anyhow
         }
     })
     .await?;
-    server.await?;
 
     assert!(heartbeat.exists());
     assert_eq!(app.db.lock().unwrap().token()?.as_deref(), Some("b"));
     assert!(tasks.is_empty());
+    let room = app
+        .client
+        .get_room(&matrix_sdk::ruma::RoomId::parse(ROOM)?)
+        .unwrap();
+    let mut cmd = message("!clanker help");
+    cmd.raw["event_id"] = json!("$new");
+    cmd.raw["origin_server_ts"] = json!(now());
+    let job = app.prepare(&room, cmd.clone(), 0).await?.unwrap();
+    assert!(job.immediate());
+    drop(job);
+    cmd.raw["event_id"] = json!("$other");
+    cmd.raw["content"]["body"] = json!("!clanker hello there");
+    assert!(
+        !app.prepare(&room, cmd.clone(), 0)
+            .await?
+            .unwrap()
+            .immediate()
+    );
+    cmd.raw["sender"] = json!("@unknown:example.org");
+    assert!(!app.allowed(&room, cmd.sender(), false).await?);
+    Arc::get_mut(&mut app).unwrap().config.rooms.clear();
+    app.db.lock().unwrap().joined(ROOM, now(), Some(OWNER))?;
+    assert!(app.retain_room(&room).await?);
+    assert!(!app.direct(&room, OWNER).await?);
+    assert!(!app.allowed(&room, OWNER, true).await?);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
     assert!(
         app.client
             .get_room(&matrix_sdk::ruma::RoomId::parse(ROOM)?)
             .is_some()
     );
     Ok(())
+}
+
+#[test]
+fn pills_and_display_names_parse_operator_commands() {
+    for body in [
+        "Clanker: block user @u:host",
+        "@Clanker, block user @u:host",
+        "Clanker block user @u:host",
+    ] {
+        let mut m = message(body);
+        for formatted in [true, false] {
+            if formatted {
+                m.raw["content"]["formatted_body"] = json!(
+                    "<a href=\"https://matrix.to/#/%40clanker%3Aexample.org\">Clanker</a>: block user @u:host"
+                );
+            } else {
+                m.raw["content"]["formatted_body"] = json!("");
+                m.raw["content"]["m.mentions"] = json!({"user_ids":[BOT]});
+            }
+            let body = m
+                .addressed(
+                    BOT,
+                    "!",
+                    false,
+                    false,
+                    false,
+                    (!formatted).then_some("Clanker"),
+                )
+                .unwrap();
+            assert_eq!(
+                config::command(&body, true),
+                Some(Command::Change(
+                    "block".into(),
+                    "user".into(),
+                    "@u:host".into()
+                ))
+            );
+        }
+    }
+}
+#[test]
+fn edit_author_and_plain_body_and_echo() {
+    let original = message("before");
+    let mut edit = message("* after");
+    edit.raw["content"]["m.relates_to"] = json!({"rel_type":"m.replace","event_id":"$id"});
+    edit.raw["content"]["m.new_content"] = json!({"body":"Vec<String>"});
+    assert_eq!(
+        crate::history::replacement(&original, &edit, false, false),
+        Some("Vec<String>")
+    );
+    assert_eq!(edit.invalidation(BOT), Some("$id"));
+    edit.raw["sender"] = json!(BOT);
+    assert!(edit.invalidation(BOT).is_none());
+    assert!(crate::history::replacement(&original, &edit, false, false).is_none());
+}
+#[test]
+fn thread_window_keeps_payer_and_excludes_future_posts() {
+    let mut history = vec![];
+    for n in (0..120).rev() {
+        let mut m = message("text");
+        m.raw["event_id"] = json!(format!("$event{n}"));
+        m.raw["content"]["m.relates_to"] = render::relation("$parent", Some("$root"));
+        history.push(m);
+    }
+    let payer = history[4].clone();
+    let window = crate::history::window(&payer, "$root", BOT, history, 50);
+    assert_eq!(window.len(), 50);
+    assert_eq!(window[0].id(), "$event115");
+    assert_eq!(window[49].id(), "$event66");
+}
+#[test]
+fn pending_init_resumes_only_matching_device_and_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let (_, mut m) = settings();
+    let db = State::open(&path, true).unwrap();
+    assert!(db.initializing(&m).unwrap());
+    db.pin("public").unwrap();
+    drop(db);
+    let daemon = State::open(&path, false).unwrap();
+    assert!(daemon.check(&m, "public").is_err());
+    drop(daemon);
+    let db = State::open(&path, true).unwrap();
+    assert!(db.initializing(&m).unwrap());
+    assert!(db.pin("other").is_err());
+    m.device_id.push('x');
+    assert!(db.initializing(&m).is_err());
+    m.device_id.pop();
+    db.pin("public").unwrap();
+    db.bind(&m, "public").unwrap();
+    assert!(!db.initializing(&m).unwrap());
+    db.check(&m, "public").unwrap();
+}
+#[test]
+fn claims_prune_only_expired_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let db = State::open(&path, true).unwrap();
+    for id in ["$old", "$new"] {
+        assert!(db.claim(id, 1, 0, false).unwrap());
+    }
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE claims SET claimed_at=0 WHERE event='$old'", [])
+        .unwrap();
+    assert_eq!(db.prune().unwrap(), 1);
+    assert!(!db.claim("$new", 1, 0, false).unwrap());
+}
+#[test]
+fn matrix_config_errors_name_the_field() {
+    for (from, to, key) in [
+        ("3000", "0", "matrix.edit_interval_ms"),
+        ("stream =", "typo =", "matrix.typo"),
+        (OWNER, "no", "matrix.owner"),
+    ] {
+        let err = config::parse(&EXAMPLE.replace(from, to), Path::new("."))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains(key), "{err}");
+    }
+}
+#[test]
+fn tables_and_list_start() {
+    let html = render::html("|x|y|\n|---|---|\n|a|b|\n\n12. more");
+    assert!(
+        html.contains("<th>x</th>")
+            && html.contains("<td>a</td>")
+            && html.contains("<ol start=\"12\">"),
+        "{html}"
+    );
+}
+#[tokio::test]
+async fn stream_timer_and_auto_thread_rules() {
+    use crate::reply::{auto_thread, edit_timer};
+    assert_eq!(
+        edit_timer(1000).missed_tick_behavior(),
+        tokio::time::MissedTickBehavior::Delay
+    );
+    assert!(!auto_thread(true, false, 3, "long"));
+    assert!(!auto_thread(false, true, 3, "long"));
+    assert!(!auto_thread(
+        false,
+        false,
+        3,
+        "yes\n\n**Sources**\n1. [long](<https://example.org/>)"
+    ));
+    assert!(auto_thread(false, false, 3, "long"));
+}
+#[allow(dead_code)]
+#[path = "../../../tests/http.rs"]
+mod http;
+#[tokio::test]
+async fn whoami_retries_outage_but_rejects_wrong_identity() {
+    let (_, mut m) = settings();
+    let (url, job) = http::serve(vec![
+        (503, "{}".into()),
+        (
+            200,
+            json!({"user_id":m.user_id,"device_id":m.device_id}).to_string(),
+        ),
+        (200, "{}".into()),
+    ])
+    .await;
+    m.homeserver_url = url;
+    let h = clanker_core::http().unwrap();
+    identity::whoami(&h, &m, "test").await.unwrap();
+    assert!(
+        identity::whoami(&h, &m, "test")
+            .await
+            .unwrap_err()
+            .is::<clanker_core::Permanent>()
+    );
+    assert_eq!(job.await.unwrap().len(), 3);
 }

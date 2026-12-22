@@ -18,7 +18,7 @@ fn escape(text: &str) -> String {
 pub fn html(text: &str) -> String {
     let mut out = String::new();
     let mut ends = vec![];
-    for event in Parser::new(text) {
+    for event in Parser::new_ext(text, pulldown_cmark::Options::ENABLE_TABLES) {
         match event {
             Event::Start(tag) => {
                 let (start, end) = match tag {
@@ -27,7 +27,16 @@ pub fn html(text: &str) -> String {
                     Tag::BlockQuote(_) => ("<blockquote>", "</blockquote>"),
                     Tag::CodeBlock(_) => ("<pre><code>", "</code></pre>"),
                     Tag::List(None) => ("<ul>", "</ul>"),
-                    Tag::List(Some(_)) => ("<ol>", "</ol>"),
+                    Tag::List(Some(1)) => ("<ol>", "</ol>"),
+                    Tag::List(Some(start)) => {
+                        out.push_str(&format!("<ol start=\"{start}\">"));
+                        ("", "</ol>")
+                    }
+                    Tag::Table(_) => ("<table>", "</table>"),
+                    Tag::TableHead => ("<thead><tr>", "</tr></thead>"),
+                    Tag::TableRow => ("<tr>", "</tr>"),
+                    Tag::TableCell if ends.last() == Some(&"</tr></thead>") => ("<th>", "</th>"),
+                    Tag::TableCell => ("<td>", "</td>"),
                     Tag::Item => ("<li>", "</li>"),
                     Tag::Emphasis => ("<em>", "</em>"),
                     Tag::Link { dest_url, .. } => {

@@ -34,49 +34,114 @@ pub fn plain(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-pub fn split(s: &str, max: usize) -> Vec<String> {
+struct Fence<'a> {
+    start: usize,
+    end: usize,
+    opener: &'a str,
+    ticks: &'a str,
+}
+fn fences(text: &str) -> Vec<Fence<'_>> {
     let mut out = vec![];
-    let mut rest = s.trim();
-    let mut fence = String::new();
-    while !rest.is_empty() {
-        let prefix = if fence.is_empty() {
-            String::new()
+    let mut open: Option<Fence<'_>> = None;
+    let mut start = 0;
+    for line in text.split('\n') {
+        let end = start + line.len();
+        let trim = line.trim_start();
+        if let Some(f) = &open {
+            if let Some((_, tail)) = trim.split_once(f.ticks) {
+                let tail = tail.trim_start_matches('\x60');
+                if tail.is_empty() || tail.starts_with([' ', '\t']) || tail.contains(f.ticks) {
+                    let mut closed = open.take().unwrap();
+                    closed.end = end;
+                    out.push(closed);
+                }
+            }
         } else {
-            format!("{fence}\n")
-        };
+            let lang = trim.trim_start_matches('\x60');
+            let ticks = &trim[..trim.len() - lang.len()];
+            if ticks.len() >= 3 && !lang.contains(ticks) {
+                let opener = if lang.len() <= 50 && !lang.contains(char::is_whitespace) {
+                    trim
+                } else {
+                    ticks
+                };
+                open = Some(Fence {
+                    start,
+                    end: usize::MAX,
+                    ticks,
+                    opener,
+                });
+            }
+        }
+        start = end + 1;
+    }
+    out.extend(open);
+    out
+}
+fn unclosed(text: &str) -> Option<&str> {
+    fences(text)
+        .last()
+        .filter(|f| f.end == usize::MAX)
+        .map(|f| f.ticks)
+}
+pub fn answer_text(text: &str) -> &str {
+    text.rsplit_once("\n\n**Sources**\n1. [")
+        .map_or(text, |p| p.0)
+}
+pub fn split(s: &str, max: usize) -> Vec<String> {
+    let s = s.trim();
+    let spans = fences(s);
+    let mut start = 0;
+    let mut out = vec![];
+    let mut prefix = String::new();
+    while start < s.len() {
+        let rest = &s[start..];
         let room = max.saturating_sub(units(&prefix));
-        let chunk = cut(rest, room);
+        let mut chunk = cut(rest, room);
         if chunk.len() == rest.len() {
             out.push(prefix + rest);
             break;
         }
-        let chunk = cut(chunk, room.saturating_sub(4));
-        if chunk.is_empty() {
-            break;
-        }
-        let end = ["\n\n", "\n", " "]
-            .iter()
-            .find_map(|p| chunk.rfind(p).filter(|&i| i >= chunk.len() / 2))
-            .unwrap_or(chunk.len());
-        let (piece, next) = rest.split_at(end);
-        for line in piece.lines() {
-            let line = line.trim_start();
-            if line.starts_with("\x60\x60\x60") {
-                if fence.is_empty() {
-                    fence = cut(line, 100.min(max / 4)).to_string()
-                } else {
-                    fence.clear()
-                }
+        let mut suffix = String::new();
+        let mut reopen = String::new();
+        let end = loop {
+            if chunk.is_empty() {
+                return out;
             }
-        }
-        let mut part = prefix + piece.trim_end();
-        if !fence.is_empty() {
-            part += "\n\x60\x60\x60"
-        }
+            let n = ["\n\n", "\n", " "]
+                .iter()
+                .find_map(|p| chunk.rfind(p).filter(|&i| i > 0 && i >= chunk.len() / 2))
+                .unwrap_or(chunk.len());
+            if let Some(f) = spans
+                .iter()
+                .find(|f| f.start < start + n && start + n < f.end && f.ticks.len() * 2 + 4 < max)
+            {
+                let available = room.saturating_sub(f.ticks.len() + 1);
+                if units(&chunk[..n]) > available {
+                    chunk = cut(chunk, available);
+                    continue;
+                }
+                if start <= f.start && f.start > start && start + n < f.start + f.opener.len() {
+                    break f.start - start;
+                }
+                suffix = format!("\n{}", f.ticks);
+                reopen = format!(
+                    "{}\n",
+                    if units(f.opener) + f.ticks.len() + 4 < max {
+                        f.opener
+                    } else {
+                        f.ticks
+                    }
+                );
+            }
+            break n;
+        };
+        let part = prefix + rest[..end].trim_end() + &suffix;
         if !part.trim().is_empty() {
-            out.push(part)
+            out.push(part);
         }
-        rest = next.trim_start_matches('\n');
+        prefix = reopen;
+        start = s.len() - rest[end..].trim_start_matches('\n').len();
     }
     out
 }
@@ -182,7 +247,7 @@ impl Sources {
                     }
                 }
             }
-            if !markers.is_empty() && text.matches("\x60\x60\x60").count().is_multiple_of(2) {
+            if !markers.is_empty() && unclosed(text).is_none() {
                 let end = text.trim_end().len();
                 if end > 0 {
                     markers.insert(0, ' ')
@@ -192,6 +257,9 @@ impl Sources {
         }
     }
     pub fn finish(&mut self, text: &str) -> String {
+        self.with_note(text, "")
+    }
+    pub fn with_note(&mut self, text: &str, note: &str) -> String {
         static MARK: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?s)\x60{3}.*?(?:\x60{3}|$)|\x60[^\x60\n]*\x60|\[(\d+)\]").unwrap()
         });
@@ -212,12 +280,13 @@ impl Sources {
                 .and_then(|i| i.checked_sub(1))
                 .and_then(|i| self.results.get(i))
                 .cloned()
-                && let Some(n) = self.number(pair)
             {
                 body += &text[last..start];
-                let marker = format!("[{n}]");
-                if !body.ends_with(&marker) {
-                    body += &marker
+                if let Some(n) = self.number(pair) {
+                    let marker = format!("[{n}]");
+                    if !body.ends_with(&marker) {
+                        body += &marker
+                    }
                 }
                 last = whole.end()
             }
@@ -246,8 +315,11 @@ impl Sources {
             }
         }
         let mut out = body.trim().to_owned();
-        if !out.matches("\x60\x60\x60").count().is_multiple_of(2) {
-            out += "\n\x60\x60\x60"
+        if let Some(ticks) = unclosed(&out) {
+            out += &format!("\n{ticks}");
+        }
+        if !note.is_empty() {
+            out += &format!("\n\n_({note})_");
         }
         if !self.cited.is_empty() {
             out += "\n\n**Sources**"

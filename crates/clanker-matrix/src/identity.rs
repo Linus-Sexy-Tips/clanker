@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use crate::{config::Matrix, state::State};
 use anyhow::{Context, Result, ensure};
-use clanker_core::{V, config::secret};
+use clanker_core::{Permanent, V, config::secret};
 use matrix_sdk::{
     Client, SessionMeta, SessionTokens, SqliteCryptoStore,
     authentication::matrix::MatrixSession,
@@ -17,60 +17,95 @@ use std::{path::Path, time::Duration};
 pub fn matches_identity(m: &Matrix, who: &V) -> bool {
     who["user_id"] == m.user_id && who["device_id"] == m.device_id && who["is_guest"] != true
 }
+pub async fn whoami(http: &reqwest::Client, m: &Matrix, token: &str) -> Result<()> {
+    for delay in [0, 1, 2, 4] {
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        let r = http
+            .get(format!(
+                "{}/_matrix/client/v3/account/whoami",
+                m.homeserver_url.trim_end_matches('/')
+            ))
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await;
+        let status = r.as_ref().map_or(0, |r| r.status().as_u16());
+        ensure!(
+            !matches!(status, 401 | 403),
+            Permanent("Matrix token rejected".into())
+        );
+        if let Ok(r) = r
+            && r.status().is_success()
+            && let Ok(who) = r.json::<V>().await
+        {
+            ensure!(
+                matches_identity(m, &who),
+                Permanent("whoami account or device mismatch".into())
+            );
+            return Ok(());
+        }
+        eprintln!(
+            "{}",
+            clanker_core::json!({"level":"WARN","kind":"matrix_whoami","status":status})
+        );
+    }
+    anyhow::bail!("Matrix unavailable")
+}
 pub async fn open(m: &Matrix, dir: &Path, init: bool) -> Result<(Client, State)> {
-    let token = secret("MATRIX_ACCESS_TOKEN")?;
-    let pass = secret("MATRIX_STORE_PASSPHRASE")?;
+    let token = secret("MATRIX_ACCESS_TOKEN").map_err(clanker_core::configuration)?;
+    let pass = secret("MATRIX_STORE_PASSPHRASE").map_err(clanker_core::configuration)?;
     let crypto = dir.join("crypto");
     let path = dir.join("state.db");
-    if init {
+    let has_crypto = crypto.join("matrix-sdk-crypto.sqlite3").is_file();
+    if !init {
         ensure!(
-            !crypto.exists() && !path.exists(),
-            "refusing to overwrite Matrix state"
+            has_crypto && path.is_file(),
+            Permanent("missing Matrix store or binding".into())
         );
     } else {
         ensure!(
-            crypto.join("matrix-sdk-crypto.sqlite3").is_file() && path.is_file(),
-            "missing Matrix store or binding"
+            path.is_file() || !crypto.exists(),
+            Permanent("unbound Matrix crypto store".into())
         );
-    }
-    let http = clanker_core::http()?;
-    let who: V = http
-        .get(format!(
-            "{}/_matrix/client/v3/account/whoami",
-            m.homeserver_url.trim_end_matches('/')
-        ))
-        .bearer_auth(&token)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    ensure!(
-        matches_identity(m, &who),
-        "whoami account or device mismatch"
-    );
-    if init {
         std::fs::create_dir_all(dir)?;
     }
+    let http = clanker_core::http()?;
+    whoami(&http, m, &token).await?;
     let db = State::open(&path, init)?;
-    if !init {
-        // The SDK creates a fresh Olm account on restore if none exists. Check first.
-        let store = SqliteCryptoStore::open(&crypto, Some(&pass)).await?;
+    let pending = init && db.initializing(m)?;
+    let pinned = if pending { db.pending_key()? } else { None };
+    ensure!(
+        has_crypto || pending && pinned.is_none(),
+        Permanent("missing Matrix crypto store".into())
+    );
+    let store = SqliteCryptoStore::open(&crypto, Some(&pass)).await?;
+    let account = store.load_account().await?;
+    if let Some(account) = account {
+        ensure!(
+            account.user_id().as_str() == m.user_id && account.device_id().as_str() == m.device_id,
+            Permanent("crypto account mismatch".into())
+        );
+        let key = account.identity_keys().ed25519.to_base64();
+        if pending {
+            db.pin(&key)?;
+        } else {
+            db.check(m, &key)?;
+        }
+    } else {
+        ensure!(
+            pending && pinned.is_none(),
+            Permanent("missing device keys".into())
+        );
+    }
+    if !pending {
         let identity = store
             .load_identity()
             .await?
-            .context("missing signing identity")?;
+            .context(Permanent("missing signing identity".into()))?;
         ensure!(
             identity.status().await.is_complete(),
-            "incomplete signing identity"
+            Permanent("incomplete signing identity".into())
         );
-        let account = store.load_account().await?.context("missing device keys")?;
-        ensure!(
-            account.user_id().as_str() == m.user_id && account.device_id().as_str() == m.device_id,
-            "crypto account mismatch"
-        );
-        db.check(m, &account.identity_keys().ed25519.to_base64())?;
     }
     let mut builder = Client::builder()
         .homeserver_url(&m.homeserver_url)
@@ -100,7 +135,8 @@ pub async fn open(m: &Matrix, dir: &Path, init: bool) -> Result<(Client, State)>
     let enc = client.encryption();
     enc.wait_for_e2ee_initialization_tasks().await;
     let key = enc.ed25519_key().await.context("missing device key")?;
-    if init {
+    if pending {
+        db.pin(&key)?;
         enc.bootstrap_cross_signing_if_needed(None)
             .await
             .context("cross-signing failed, check account and interactive auth requirements")?;
@@ -109,25 +145,54 @@ pub async fn open(m: &Matrix, dir: &Path, init: bool) -> Result<(Client, State)>
         enc.cross_signing_status()
             .await
             .is_some_and(|s| s.is_complete()),
-        "missing cross-signing keys"
+        Permanent("missing cross-signing keys".into())
     );
-    if init {
+    const RECOVERY: &str = "clanker.pending_recovery";
+    if pending {
+        let storage = enc.secret_storage();
+        let enabled = storage.is_enabled().await?;
+        let previous = store.get_custom_value(RECOVERY).await?;
         ensure!(
-            !enc.secret_storage().is_enabled().await?,
-            "refusing to replace existing secret storage"
+            !enabled || previous.is_some(),
+            Permanent("refusing to replace existing secret storage".into())
         );
-        if m.e2ee.key_backup {
+        if m.e2ee.key_backup && !enc.backups().are_enabled().await {
             enc.recovery().enable_backup().await?;
         }
-        let store = enc.secret_storage().create_secret_store().await?;
+        ensure!(
+            m.e2ee.key_backup == enc.backups().are_enabled().await,
+            Permanent("backup mode mismatch".into())
+        );
+        // Persist the key in the SDK's encrypted store before publishing it.
+        // A lost response after the remote commit must not cause a rotation.
+        let recovery = if enabled {
+            storage
+                .open_secret_store(&String::from_utf8(previous.unwrap())?)
+                .await?
+        } else {
+            let new = matrix_sdk_crypto::secret_storage::SecretStorageKey::new();
+            store
+                .set_custom_value(RECOVERY, new.to_base58().into_bytes())
+                .await?;
+            storage.create_secret_store().with_key(&new).await?
+        };
         db.bind(m, &key)?;
-        println!("{}", store.secret_storage_key());
+        println!("{}", recovery.secret_storage_key());
+        store.remove_custom_value(RECOVERY).await?;
     } else {
         db.check(m, &key)?;
         ensure!(
             m.e2ee.key_backup == enc.backups().are_enabled().await,
-            "backup mode differs from initialized store"
+            Permanent("backup mode differs from initialized store".into())
         );
+        if init && let Some(value) = store.get_custom_value(RECOVERY).await? {
+            let recovered = enc
+                .secret_storage()
+                .open_secret_store(&String::from_utf8(value)?)
+                .await?;
+            println!("{}", recovered.secret_storage_key());
+            store.remove_custom_value(RECOVERY).await?;
+        }
     }
     Ok((client, db))
 }

@@ -27,7 +27,7 @@ async fn run(args: &[String]) -> Result<()> {
     let mode = args.first().map_or("", String::as_str);
     ensure!(
         matches!(mode, "" | "init" | "verify") && args.len() <= 1 + usize::from(mode == "verify"),
-        "usage: clanker-matrix [init|verify [mxid]|--healthcheck]"
+        clanker_core::Permanent("usage: clanker-matrix [init|verify [mxid]|--healthcheck]".into())
     );
     let path = PathBuf::from(
         std::env::var("CLANKER_CONFIG").unwrap_or_else(|_| "/config/clanker-matrix.toml".into()),
@@ -35,7 +35,8 @@ async fn run(args: &[String]) -> Result<()> {
     let (s, m) = config::parse(
         &std::fs::read_to_string(&path)?,
         path.parent().unwrap_or(Path::new(".")),
-    )?;
+    )
+    .map_err(clanker_core::configuration)?;
     let data = Path::new(&s.config.data_dir);
     let (client, db) = identity::open(&m, &data.join("matrix"), mode == "init").await?;
     if mode == "init" {
@@ -52,7 +53,7 @@ async fn run(args: &[String]) -> Result<()> {
         return identity::verify(&client, target).await;
     }
     clanker_core::logging(&s.config.log.level);
-    let providers = Providers::load(&s.config)?;
+    let providers = Providers::load(&s.config).map_err(clanker_core::configuration)?;
     let status = store
         .setting("presence")?
         .unwrap_or_else(|| s.config.presence.custom_status.clone());
@@ -66,7 +67,8 @@ async fn run(args: &[String]) -> Result<()> {
     let mut tasks = JoinSet::new();
     let mut term = signal(SignalKind::terminate())?;
     app.presence(status).await;
-    tokio::select! {r=app.run(&mut tasks)=>r?,_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+    tokio::select! {r=app.clone().run(&mut tasks)=>r?,_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+    app.engine.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(15), async {
         while tasks.join_next().await.is_some() {}
     })
@@ -85,9 +87,6 @@ async fn main() -> ExitCode {
     }
     match run(&args).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("Clanker Matrix: {e}");
-            ExitCode::from(78)
-        }
+        Err(e) => clanker_core::startup_error(&e),
     }
 }

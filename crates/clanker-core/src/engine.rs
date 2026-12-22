@@ -4,7 +4,7 @@ use crate::{
     commands::{self, Command},
     config::{Settings, Tier},
     now,
-    provider::{Billing, Frame, Outcome, Providers, timeout},
+    provider::{Billing, Frame, Outcome, Providers, turn_timeout},
     replay::{Chain, Replay},
     spend::{self, Usage, day, fmt, usd},
     store::{Row, Store},
@@ -54,12 +54,14 @@ pub struct Engine {
     times: Mutex<HashMap<String, Instant>>,
     started: Instant,
     failed: AtomicUsize,
+    stopping: AtomicBool,
     write_error: AtomicBool,
 }
 struct Account<'a> {
     engine: &'a Engine,
     turn: &'a Turn,
     tier: &'a Tier,
+    deadline: tokio::time::Instant,
     cap: i64,
     alerts: Mutex<Vec<String>>,
     model_row: Mutex<Option<i64>>,
@@ -68,7 +70,11 @@ impl Account<'_> {
     fn check(&self) -> Result<Option<&'static str>> {
         let s = &self.engine.settings;
         spend::blocked(
-            &self.engine.store.lock().unwrap(),
+            &self
+                .engine
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             &s.config,
             &self.turn.user,
             &day(&s.zone),
@@ -76,16 +82,26 @@ impl Account<'_> {
         )
     }
     fn alert(&self, text: String) {
-        self.alerts.lock().unwrap().push(text)
+        self.alerts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(text)
     }
 }
 impl Billing for Account<'_> {
+    fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
     fn allowed(&self) -> bool {
-        matches!(self.check(), Ok(None))
+        !self.engine.stopping.load(Relaxed) && matches!(self.check(), Ok(None))
     }
     fn record(&self, provider: &str, mut usage: Usage, cost: Option<i64>) {
         let s = &self.engine.settings;
-        let mut db = self.engine.store.lock().unwrap();
+        let mut db = self
+            .engine
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let d = day(&s.zone);
         let month = &d[..7];
         if let Some(cost) = cost {
@@ -98,28 +114,23 @@ impl Billing for Account<'_> {
                     tracing::error!("cannot persist missing cost warning")
                 }
             }
-            if db
-                .mark("unpriced", &format!("{provider}/{}", self.tier.model), &d)
-                .unwrap_or(true)
-            {
+            if db.mark("unpriced", provider, &d).unwrap_or(false) {
                 self.alert(format!(
-                    "{provider} omitted cost metadata. Usage totals are incomplete. {}",
-                    if s.config.limits.enabled {
-                        "Spending is paused for the rest of this month."
-                    } else {
-                        "Caps are disabled."
-                    }
+                    "{provider} omitted cost metadata. Totals include only known charges."
                 ))
             }
         }
         tracing::info!(
             provider,
-            cost_micros = cost,
+            cost_micros = usage.cost,
             input = usage.input,
             output = usage.output,
             "usage"
         );
-        let mut row = self.model_row.lock().unwrap();
+        let mut row = self
+            .model_row
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let written = if provider == "exa"
             && row.is_some_and(|id| db.web_charge(id, &d, &usage).unwrap_or(false))
         {
@@ -166,7 +177,7 @@ impl Billing for Account<'_> {
             .engine
             .store
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .mark(kind, provider, &day(&self.engine.settings.zone))
             .unwrap_or(true)
         {
@@ -178,6 +189,18 @@ impl Billing for Account<'_> {
 }
 impl Engine {
     pub fn new(settings: Settings, store: Store, providers: Providers) -> Self {
+        let c = &settings.config;
+        tracing::info!(
+            version = env!("CARGO_PKG_VERSION"),
+            platform = if c.matrix { "matrix" } else { "fluxer" },
+            provider = c.model.provider,
+            model = c.model.name,
+            pro_provider = c.pro.provider.as_deref().filter(|_| c.pro.enabled),
+            pro_model = c.pro.model.as_deref().filter(|_| c.pro.enabled),
+            tools = c.tools.provider,
+            rooms_or_guilds = c.guilds.len(),
+            "starting Clanker"
+        );
         let l = &settings.config.limits;
         Self {
             slots: Semaphore::new(l.max_concurrent),
@@ -191,11 +214,18 @@ impl Engine {
             users: Default::default(),
             started: Instant::now(),
             failed: AtomicUsize::new(0),
+            stopping: AtomicBool::new(false),
             write_error: AtomicBool::new(false),
         }
     }
+    pub fn shutdown(&self) {
+        self.stopping.store(true, Relaxed);
+    }
     pub fn due(&self, key: String, secs: usize) -> bool {
-        let mut map = self.times.lock().unwrap();
+        let mut map = self
+            .times
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let interval = Duration::from_secs(secs as u64);
         if map.get(&key).is_some_and(|t| t.elapsed() < interval) {
             return false;
@@ -203,26 +233,42 @@ impl Engine {
         map.insert(key, Instant::now());
         true
     }
+    pub fn heartbeat(&self, client: &reqwest::Client, tasks: &mut tokio::task::JoinSet<()>) {
+        if std::fs::write(&self.settings.heartbeat, []).is_err() {
+            tracing::warn!("heartbeat unavailable")
+        }
+        self.sweep();
+        let url = &self.settings.config.health.ping_url;
+        if !url.is_empty() && self.due("ping".into(), 300) {
+            let req = client.get(url).timeout(Duration::from_secs(10));
+            tasks.spawn(async move {
+                let _ = req.send().await;
+            });
+        }
+    }
     pub fn sweep(&self) {
         self.times
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, t| t.elapsed().as_secs() < 3600);
         self.notices
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, t| t.elapsed().as_secs() < 86400);
         self.replay
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sweep(&self.settings.config.cache);
         self.users
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, s| Arc::strong_count(s) > 1)
     }
     pub fn notice(&self, id: String) {
-        self.notices.lock().unwrap().insert(id, Instant::now());
+        self.notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, Instant::now());
     }
     pub async fn run(&self, p: &dyn Platform, mut r: Turn) -> Result<()> {
         let s = &self.settings;
@@ -244,8 +290,17 @@ impl Engine {
                 self.started.elapsed().as_secs(),
                 queued.saturating_sub(active)
             );
-            let a =
-                commands::execute(s, &self.store.lock().unwrap(), user, &r.roles, cmd, &status)?;
+            let a = commands::execute(
+                s,
+                &self
+                    .store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                user,
+                &r.roles,
+                cmd,
+                &status,
+            )?;
             if let Some(v) = a.presence {
                 p.presence(v)
             }
@@ -263,7 +318,7 @@ impl Engine {
         let sem = self
             .users
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(user.clone())
             .or_insert_with(|| Arc::new(Semaphore::new(1)))
             .clone();
@@ -300,7 +355,10 @@ impl Engine {
         };
         r.roles = roles;
         let (pro, personality) = {
-            let db = self.store.lock().unwrap();
+            let db = self
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let policy = db.policy(c)?;
 
             (policy.pro(c, user, &r.roles), db.setting("personality")?)
@@ -312,6 +370,7 @@ impl Engine {
             engine: self,
             turn: &r,
             tier: &t,
+            deadline: tokio::time::Instant::now() + turn_timeout(&t),
             cap,
             alerts: Default::default(),
             model_row: Default::default(),
@@ -322,7 +381,7 @@ impl Engine {
             let due = self
                 .store
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .mark(
                     &format!("notice:{reason}"),
                     user,
@@ -344,12 +403,11 @@ impl Engine {
                     mins / 60,
                     mins % 60
                 ),
-                "monthly" => format!(
+                _ => format!(
                     "I've reached my monthly spend limit of {}. It resets on {}.",
                     fmt(usd(l.monthly_usd)),
                     z.date().last_of_month().tomorrow()?
                 ),
-                _ => "Spending is paused because a provider omitted cost information.".into(),
             };
             if l.notice == "dm" && r.guild.is_some() && p.dm(user, &text).await.is_ok() {
                 p.react("⏳").await
@@ -363,22 +421,27 @@ impl Engine {
             let tx = tx;
             let answer = async {
                 for replay in [true, false] {
-                    let Some(mut chain) = p.history(&t, replay).await? else {
+                    let Some(mut chain) =
+                        tokio::time::timeout_at(account.deadline, p.history(&t, replay)).await??
+                    else {
+                        if replay {
+                            continue;
+                        }
                         return Ok::<_, anyhow::Error>((
-                            Outcome::Answer(
-                                format!(
-                                    "This reply chain is too long for me (my limit is {} messages or about {} tokens). Please start a new one by mentioning me in a fresh message.",
-                                    c.context.max_messages, t.chain
-                                ),
-                                false,
-                            ),
+                            Outcome::Notice(format!(
+                                "This reply chain is too long for me (my limit is {} messages or about {} tokens). Please start a new one by mentioning me in a fresh message.",
+                                c.context.max_messages, t.chain
+                            )),
                             Chain::default(),
                         ));
                     };
                     let outcome = self.providers.run(c, &t, &mut chain, &account, &tx).await;
                     if matches!(outcome, Outcome::Rebuild) && replay {
                         if let Some(id) = chain.anchor {
-                            self.replay.lock().unwrap().invalidate(&id)
+                            self.replay
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .evict(&id)
                         }
                         continue;
                     }
@@ -386,24 +449,37 @@ impl Engine {
                 }
                 Ok((Outcome::Failed, Chain::default()))
             };
-            let result =
-                tokio::time::timeout((timeout(&t) * 2).min(Duration::from_secs(1800)), answer)
-                    .await;
+            let result = answer.await;
             drop(tx);
             result
         };
         let (result, ()) = tokio::join!(produce, p.stream(rx));
-        let alerts = std::mem::take(&mut *account.alerts.lock().unwrap());
+        let alerts = std::mem::take(
+            &mut *account
+                .alerts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         for alert in alerts {
             let _ = p.dm(&c.owner_id, &alert).await;
         }
         match result {
-            Ok(Ok((Outcome::Answer(text, reusable), chain))) => {
-                let ids = p.finish(&text, !reusable).await?;
+            Err(error) => {
+                tracing::warn!(kind = "history", "platform history unavailable");
+                return Err(error);
+            }
+            Ok((Outcome::Notice(text), _)) => {
+                self.failed.store(0, Relaxed);
+                p.finish(&text, true).await?;
+            }
+            Ok((Outcome::Answer(text, reusable), chain)) => {
+                let ids = p.finish(&text, false).await.inspect_err(|_| {
+                    tracing::warn!(kind = "delivery", "platform delivery failed")
+                })?;
                 if reusable {
                     self.replay
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .put(&c.cache, chain, ids, t.fingerprint)
                 }
                 self.failed.store(0, Relaxed);
@@ -415,7 +491,7 @@ impl Engine {
                 p.finish(
                     &format!(
                         "Sorry, I can't reach {} right now. Please try again in a few minutes.",
-                        t.provider
+                        commands::label(&t.provider)
                     ),
                     true,
                 )
@@ -449,7 +525,7 @@ mod tests {
         }
     }
     #[test]
-    fn missing_cost_warns_once_and_caps_fail_closed() {
+    fn missing_cost_warns_once_and_keeps_known_totals() {
         for enabled in [true, false] {
             let engine = build(enabled);
             let t = engine.settings.tier(false, None);
@@ -458,6 +534,7 @@ mod tests {
                 engine: &engine,
                 turn: &turn,
                 tier: &t,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(60),
                 cap: 1000,
                 alerts: Default::default(),
                 model_row: Default::default(),
@@ -466,13 +543,21 @@ mod tests {
             for _ in 0..2 {
                 bill.record("neuralwatt", Usage::default(), None)
             }
-            assert_eq!(bill.alerts.lock().unwrap().len(), 1);
-            assert_eq!(bill.allowed(), !enabled);
+            assert_eq!(
+                bill.alerts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len(),
+                1
+            );
+            assert!(bill.allowed());
+            engine.shutdown();
+            assert!(!bill.allowed());
             assert_eq!(
                 engine
                     .store
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .totals("1", &day(&engine.settings.zone))
                     .unwrap(),
                 (125, 125)
@@ -503,6 +588,7 @@ mod tests {
             engine: &engine,
             turn: &turn,
             tier: &tier,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
             cap: 1000,
             alerts: Default::default(),
             model_row: Default::default(),
@@ -512,7 +598,7 @@ mod tests {
         engine
             .store
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .write(Row {
                 ts: now(),
                 day: date.clone(),
@@ -533,7 +619,10 @@ mod tests {
             Some(980),
         );
         assert!(!bill.allowed());
-        let db = engine.store.lock().unwrap();
+        let db = engine
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(db.totals("1", &date).unwrap(), (1000, 1100));
         assert_eq!(db.stats(&date).unwrap(), [2, 1100, 0, 0, 1, 0]);
     }

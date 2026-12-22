@@ -10,18 +10,8 @@ use std::{io::Read, time::Duration};
 
 pub fn candidate(c: &V, count: usize) -> bool {
     let i = &c["info"];
-    count > 0
-        && c["msgtype"] == "m.image"
-        && matches!(
-            string(&i["mimetype"]),
-            "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-        )
-        && i["size"]
-            .as_u64()
-            .is_some_and(|n| n > 0 && n <= image::limit(count) as u64)
-        && ["w", "h"]
-            .iter()
-            .all(|k| i[k].as_u64().unwrap_or(0) <= 8000)
+    c["msgtype"] == "m.image"
+        && image::supported(string(&i["mimetype"]), &i["size"], &i["w"], &i["h"], count)
 }
 pub fn append(data: &mut Vec<u8>, chunk: &[u8], max: usize) -> Result<()> {
     ensure!(data.len() + chunk.len() <= max, "oversize media");

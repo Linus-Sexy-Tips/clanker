@@ -210,16 +210,20 @@ impl Stream {
                 if call["id"].is_string() {
                     b["id"] = call["id"].clone()
                 }
-                append(&mut b["name"], &call["function"]["name"]);
+                let name = &call["function"]["name"];
+                if name.is_string() && b["name"] != *name {
+                    append(&mut b["name"], name);
+                }
                 *self.partial.entry(i).or_default() += string(&call["function"]["arguments"]);
             }
             if let Some(stop) = choice["finish_reason"].as_str() {
                 self.stop = match stop {
                     "stop" => "end_turn",
                     "length" => "max_tokens",
-                    "tool_calls" => "tool_use",
+                    "tool_calls" | "function_call" => "tool_use",
                     "content_filter" => "refusal",
-                    x => x,
+                    "" => "",
+                    _ => "end_turn",
                 }
                 .into()
             }

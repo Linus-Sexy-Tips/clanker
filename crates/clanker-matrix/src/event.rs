@@ -95,6 +95,10 @@ impl Message {
         }
         body
     }
+    pub fn invalidation(&self, bot: &str) -> Option<&str> {
+        self.invalidates()
+            .filter(|_| self.sender() != bot || self.raw["type"] == "m.room.redaction")
+    }
     pub fn addressed(
         &self,
         bot: &str,
@@ -102,6 +106,7 @@ impl Message {
         dm: bool,
         reply: bool,
         known: bool,
+        display: Option<&str>,
     ) -> Option<String> {
         if self.sender() == bot || !self.regular() {
             return None;
@@ -119,23 +124,46 @@ impl Message {
                 == bot
         });
         static PILL: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"(?i)<a\s+[^>]*?\bhref=["']https://matrix\.to/#/([^"'?]+)"#).unwrap()
+            Regex::new(r#"(?i)<a\s+[^>]*?\bhref=["']https://matrix\.to/#/([^"'?]+)(?:\?[^"']*)?["'][^>]*>([^<]*)</a>"#).unwrap()
         });
         let html = string(&self.content()["formatted_body"])
             .rsplit("</mx-reply>")
             .next()
             .unwrap_or_default();
-        let pill = PILL.captures_iter(html).any(|c| {
+        let pill = PILL.captures_iter(html).find(|c| {
             percent_decode_str(&c[1])
                 .decode_utf8()
                 .is_ok_and(|s| s == bot)
         });
-        if !(dm || reply || known || command.is_some() || explicit || exact || pill) {
+        if !(dm || reply || known || command.is_some() || explicit || exact || pill.is_some()) {
             return None;
         }
+        let label = pill.as_ref().map(|c| {
+            c[2].replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&")
+        });
+        let mention = [
+            label.as_deref(),
+            display.filter(|_| explicit || pill.is_some()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .find_map(|label| {
+            text.strip_prefix(label)
+                .or_else(|| text.strip_prefix('@')?.strip_prefix(label))
+                .filter(|tail| {
+                    tail.is_empty()
+                        || tail.starts_with([':', ','])
+                        || tail.starts_with(char::is_whitespace)
+                })
+        });
         let stripped = command
             .or_else(|| text.strip_prefix(bot).filter(|_| exact))
+            .or(mention)
             .unwrap_or(text)
+            .trim_start()
             .trim_start_matches([':', ','])
             .trim();
         Some(stripped.to_owned())

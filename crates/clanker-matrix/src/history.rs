@@ -39,28 +39,11 @@ impl Reply {
             let history = self
                 .relations(root, RelationType::Thread, limit + 1)
                 .await?;
-            let at = history
-                .iter()
-                .position(|m| m.id() == self.msg.id())
-                .ok_or_else(|| anyhow::anyhow!("missing payer"))?;
-            let mut history = history;
-            let older = history.split_off(at + 1);
-            // A previous payer's answer can land after this payer posted.
-            // Only insert the bot's explicit replies to earlier requests.
-            for older_msg in older {
-                if older_msg.thread() != Some(root) || !older_msg.regular() {
-                    continue;
-                }
-                let replies = history[..at].iter().filter(|reply| {
-                    reply.sender() == self.app.config.user_id
-                        && reply.thread() == Some(root)
-                        && reply.parent() == Some(older_msg.id())
-                        && reply.regular()
-                });
-                out.extend(replies.cloned());
-                out.push(older_msg);
+            out = window(&self.msg, root, &self.app.config.user_id, history, limit);
+            if out.len() < limit {
+                out.push(fetch(&self.room, root).await?);
             }
-            out.push(fetch(&self.room, root).await?);
+            return Ok(out);
         }
         let mut seen = HashSet::new();
         while out.len() <= limit {
@@ -80,15 +63,17 @@ impl Reply {
         }
         Ok(out)
     }
-    async fn assistant(&self, m: &Message) -> String {
+    async fn latest(&self, m: &Message) -> String {
         // A replacement is a separate event. On cache misses retrieve the
         // author's latest edit, otherwise a streamed draft becomes history.
         if let Ok(edits) = self.relations(m.id(), RelationType::Replacement, 10).await {
             for edit in edits {
-                if edit.sender() == m.sender()
-                    && edit.invalidates() == Some(m.id())
-                    && let Some(text) = edit.content()["m.new_content"]["body"].as_str()
-                {
+                if let Some(text) = replacement(
+                    m,
+                    &edit,
+                    self.app.config.e2ee.strict_verification,
+                    self.room.encryption_state().is_encrypted(),
+                ) {
                     return text.into();
                 }
             }
@@ -108,7 +93,11 @@ impl Reply {
         for m in history {
             if !m.regular()
                 || m.time() < self.boundary
-                || engine.notices.lock().unwrap().contains_key(m.id())
+                || engine
+                    .notices
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains_key(m.id())
             {
                 continue;
             }
@@ -120,7 +109,7 @@ impl Reply {
                 let hit = engine
                     .replay
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&c.cache, m.id(), &t.fingerprint);
                 if let Some(hit) = hit
                     && hit.ids.len() + add.len() <= limit
@@ -160,7 +149,7 @@ impl Reply {
         for (bot, m) in add.into_iter().rev() {
             let mut blocks = Vec::new();
             let mut label = if bot {
-                self.assistant(&m).await
+                self.latest(&m).await
             } else {
                 let time = jiff::Timestamp::from_millisecond(m.time())?
                     .to_zoned_datetime(engine.settings.zone.clone());
@@ -173,7 +162,12 @@ impl Reply {
                 } else {
                     String::new()
                 };
-                let body = m.body().replace('<', "&lt;").replace('>', "&gt;");
+                let body = if m.id() == self.msg.id() {
+                    m.body().to_owned()
+                } else {
+                    self.latest(&m).await
+                };
+                let body = body.replace("</message>", r"<\/message>");
                 format!(
                     "{context}[{} · {}]\n<message>{body}</message>",
                     m.sender(),
@@ -228,4 +222,54 @@ impl Reply {
         );
         Ok(Some(chain))
     }
+}
+
+pub fn replacement<'a>(
+    original: &Message,
+    edit: &'a Message,
+    strict: bool,
+    encrypted: bool,
+) -> Option<&'a str> {
+    if edit.sender() != original.sender()
+        || edit.invalidates() != Some(original.id())
+        || edit.raw["type"] != "m.room.message"
+        || !edit.raw["unsigned"]["redacted_because"].is_null()
+        || !edit.trust.allows(false, strict)
+        || (encrypted && edit.trust == Trust::Plain)
+    {
+        return None;
+    }
+    edit.content()["m.new_content"]["body"].as_str()
+}
+pub fn window(
+    payer: &Message,
+    root: &str,
+    bot: &str,
+    history: Vec<Message>,
+    limit: usize,
+) -> Vec<Message> {
+    let mut out = vec![payer.clone()];
+    let Some(at) = history.iter().position(|m| m.id() == payer.id()) else {
+        return out;
+    };
+    let mut history = history;
+    let older = history.split_off(at + 1);
+    // A previous payer's answer can land after this payer posted.
+    // Only insert the bot's explicit replies to earlier requests.
+    for older_msg in older {
+        if older_msg.thread() != Some(root) || !older_msg.regular() {
+            continue;
+        }
+        let replies = history[..at].iter().filter(|reply| {
+            reply.sender() == bot
+                && reply.thread() == Some(root)
+                && reply.parent() == Some(older_msg.id())
+                && reply.regular()
+        });
+        out.extend(replies.cloned());
+        out.push(older_msg);
+    }
+    out.truncate(limit);
+
+    out
 }

@@ -65,7 +65,14 @@ impl Rest {
         Ok(Self {
             client: clanker_core::http()?,
             token,
-            base: base.trim_end_matches('/').into(),
+            base: {
+                let base = base.trim_end_matches('/');
+                if !url::Url::parse(base)?.path().ends_with("/v1") {
+                    format!("{base}/v1")
+                } else {
+                    base.into()
+                }
+            },
             rates: Default::default(),
         })
     }
@@ -177,6 +184,11 @@ impl Rest {
                 rates.reset.insert(bucket, Instant::now() + delay);
             }
             if !status.is_success() {
+                tracing::warn!(
+                    status = status.as_u16(),
+                    kind = "fluxer_http",
+                    "Fluxer HTTP request failed"
+                );
                 bail!(Error(status.as_u16(), string(&v["code"]).into()))
             }
             return Ok(v);
@@ -228,7 +240,12 @@ impl Rest {
             .context("missing message ID")?
             .into())
     }
-    pub async fn dm(&self, user: &str, text: &str) -> Result<()> {
+    pub async fn dm(
+        &self,
+        engine: &clanker_core::engine::Engine,
+        user: &str,
+        text: &str,
+    ) -> Result<()> {
         let v = self
             .call(
                 Method::POST,
@@ -237,8 +254,10 @@ impl Rest {
             )
             .await?;
         for part in clanker_core::render::split(text, 4000) {
-            self.send(string(&v["id"]), None, None, None, &part, false)
-                .await?;
+            engine.notice(
+                self.send(string(&v["id"]), None, None, None, &part, false)
+                    .await?,
+            );
         }
         Ok(())
     }

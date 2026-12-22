@@ -7,7 +7,7 @@ trap 'docker volume rm "$volume"' EXIT
 run=(docker run --rm --network none --read-only -v "$volume:/data" "$image")
 code=0
 "${run[@]}" || code=$?
-test "$code" = 78
+test "$code" = 70
 code=0
 "${run[@]}" --healthcheck || code=$?
 test "$code" = 1

@@ -34,6 +34,16 @@ pub struct Reply {
     pub boundary: i64,
     draft: Mutex<Option<String>>,
 }
+pub fn edit_timer(ms: u64) -> tokio::time::Interval {
+    let mut timer = interval(Duration::from_millis(ms));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    timer
+}
+pub fn auto_thread(dm: bool, notice: bool, threshold: usize, text: &str) -> bool {
+    !dm && !notice
+        && threshold > 0
+        && clanker_core::render::answer_text(text).chars().count() > threshold
+}
 impl Reply {
     pub fn new(app: Arc<App>, room: Room, msg: Message, dm: bool, boundary: i64) -> Self {
         Self {
@@ -45,11 +55,11 @@ impl Reply {
             draft: Mutex::new(None),
         }
     }
-    fn thread(&self, text: &str) -> Option<&str> {
+    fn thread(&self, text: &str, notice: bool) -> Option<&str> {
         let threshold = self.app.engine.settings.config.replies.thread_after_chars;
         self.msg
             .thread()
-            .or_else(|| (threshold > 0 && text.chars().count() > threshold).then(|| self.msg.id()))
+            .or_else(|| auto_thread(self.dm, notice, threshold, text).then(|| self.msg.id()))
     }
     async fn typing(&self, on: bool) {
         let state = if on {
@@ -69,8 +79,12 @@ impl Reply {
     }
     async fn post(&self, text: &str, notice: bool, partial: bool) -> Result<Vec<String>> {
         let id = self.room.room_id().as_str();
-        let thread = self.thread(text);
-        let draft = self.draft.lock().unwrap().clone();
+        let thread = self.thread(text, notice);
+        let draft = self
+            .draft
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let rel = render::relation(self.msg.id(), thread);
         let parts = render::parts(text, notice, &rel, draft.as_deref());
         if partial && parts.len() != 1 {
@@ -102,10 +116,17 @@ impl Reply {
                 self.app.engine.notice(key.clone())
             }
             if i == 0 && thread == Some(self.msg.id()) && !notice {
-                self.app.db.lock().unwrap().remember(id, self.msg.id())?;
+                self.app
+                    .db
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remember(id, self.msg.id())?;
             }
             if partial {
-                *self.draft.lock().unwrap() = Some(key.clone());
+                *self
+                    .draft
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key.clone());
             }
             ids.push(key);
         }
@@ -116,7 +137,7 @@ impl App {
     pub fn lock(&self, room: &Room) -> Arc<tokio::sync::Mutex<()>> {
         self.sends
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(room.room_id().to_string())
             .or_default()
             .clone()
@@ -152,7 +173,7 @@ impl Platform for Reply {
     }
     async fn stream(&self, mut rx: watch::Receiver<Frame>) {
         let mut typing = interval(Duration::from_secs(15));
-        let mut edits = interval(Duration::from_millis(self.app.config.edit_interval_ms));
+        let mut edits = edit_timer(self.app.config.edit_interval_ms);
         edits.tick().await;
         let mut last = String::new();
         loop {
@@ -162,7 +183,7 @@ impl Platform for Reply {
                 _ = edits.tick(), if self.app.config.stream => {
                     let frame = rx.borrow().text.clone();
                     // A replacement cannot change the original thread.
-                    let ready = self.thread(&frame).is_some()
+                    let ready = self.dm || self.thread(&frame,false).is_some()
                         || self.app.engine.settings.config.replies.thread_after_chars == 0;
                     if ready && !frame.is_empty() && frame != last {
                         let _ = self.post(&frame, false, true).await;

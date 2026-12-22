@@ -33,7 +33,7 @@ fn startup_and_health_exit_codes() {
             .unwrap()
             .status
             .code(),
-        Some(78)
+        Some(70)
     );
     fs::write(&path, "").unwrap();
     for (age, expected) in [("120", 0), ("invalid", 1), ("0", 1)] {
@@ -112,7 +112,8 @@ async fn gateway() {
             assert_eq!(auth["op"], 6);
             assert_eq!(auth["d"]["seq"], 43);
             assert_eq!(auth["d"]["session_id"], ready["session_id"]);
-            send!(json!({"op":0,"s":44,"t":"RESUMED","d":{}}));
+            send!(json!({"op":0,"s":44,"t":"MESSAGE_CREATE","d":dm}));
+            send!(json!({"op":0,"s":45,"t":"RESUMED","d":{}}));
             assert_eq!(recv!()["op"], 3);
             send!(json!({"op":9,"d":false}));
             continue;
@@ -131,14 +132,14 @@ async fn gateway() {
         }
         send!(json!({"op":0,"t":"READY","s":42,"d":ready}));
         assert_eq!(recv!()["op"], 3);
-        send!(json!({"op":0,"t":"MESSAGE_CREATE","s":43,"d":dm}));
+        send!(json!({"op":0,"t":"IGNORED","s":43,"d":dm}));
         send!(json!({"op":1,"d":null}));
         assert_eq!(recv!(), json!({"op":1,"d":43}));
         send!(json!({"op":11,"d":null}));
         send!(json!({"op":7,"d":null}));
     }
     let requests = http.await.unwrap();
-    assert!(requests[0].starts_with("GET /users/@me"));
+    assert!(requests[0].starts_with("GET /v1/users/@me"));
     assert!(
         http::body(&requests[1])["content"]
             .as_str()

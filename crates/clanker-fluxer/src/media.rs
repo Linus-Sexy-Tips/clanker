@@ -94,13 +94,13 @@ async fn bytes(api: &Url, mut url: Url, limit: usize) -> Result<Vec<u8>> {
 fn candidate(a: &V, count: usize) -> Result<(Url, usize)> {
     let limit = clanker_core::image::limit(count);
     ensure!(
-        matches!(
-            string(&a["content_type"]).split(';').next(),
-            Some("image/png" | "image/jpeg" | "image/webp" | "image/gif")
-        ) && a["size"].as_u64().is_some_and(|n| n <= limit as u64)
-            && ["width", "height"]
-                .iter()
-                .all(|k| a[k].as_u64().unwrap_or(0) <= 8000),
+        clanker_core::image::supported(
+            string(&a["content_type"]),
+            &a["size"],
+            &a["width"],
+            &a["height"],
+            count
+        ),
         "unsupported attachment"
     );
     let url = Url::parse(a["url"].as_str().unwrap_or(string(&a["proxy_url"])))?;

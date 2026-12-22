@@ -34,8 +34,9 @@ fn start() -> Result<(Arc<App>, watch::Receiver<V>)> {
     let s = Settings::parse(
         &std::fs::read_to_string(&path)?,
         path.parent().unwrap_or(Path::new(".")),
-    )?;
-    let token = secret("FLUXER_BOT_TOKEN")?;
+    )
+    .map_err(clanker_core::configuration)?;
+    let token = secret("FLUXER_BOT_TOKEN").map_err(clanker_core::configuration)?;
     let token = token
         .split_once(char::is_whitespace)
         .filter(|(k, _)| k.eq_ignore_ascii_case("bot"))
@@ -44,10 +45,10 @@ fn start() -> Result<(Arc<App>, watch::Receiver<V>)> {
         token.split_once('.').is_some_and(|(bot, key)| id(bot)
             && !key.is_empty()
             && !key.contains(char::is_whitespace)),
-        "invalid bot token"
+        clanker_core::Permanent("invalid bot token".into())
     );
     let rest = rest::Rest::new(&s.config.api_url, token.into())?;
-    let providers = Providers::load(&s.config)?;
+    let providers = Providers::load(&s.config).map_err(clanker_core::configuration)?;
     let dir = Path::new(&s.config.data_dir);
     std::fs::create_dir_all(dir)?;
     let store = Store::open(dir.join("clanker.db"))?;
@@ -73,19 +74,14 @@ async fn main() -> ExitCode {
     }
     let (app, rx) = match start() {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!(
-                "{}",
-                serde_json::json!({"level":"ERROR","message":"startup failed","reason":e.to_string()})
-            );
-            return ExitCode::from(78);
-        }
+        Err(e) => return clanker_core::startup_error(&e),
     };
     let Ok(mut term) = signal(SignalKind::terminate()) else {
         return ExitCode::from(70);
     };
     let mut tasks = JoinSet::new();
-    let code = tokio::select! {code=gateway::run(app,rx,&mut tasks)=>code,_=term.recv()=>0,_=tokio::signal::ctrl_c()=>0};
+    let code = tokio::select! {code=gateway::run(app.clone(),rx,&mut tasks)=>code,_=term.recv()=>0,_=tokio::signal::ctrl_c()=>0};
+    app.engine.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(15), async {
         while tasks.join_next().await.is_some() {}
     })
