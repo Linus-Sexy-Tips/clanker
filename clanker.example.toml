@@ -74,6 +74,7 @@ replay_ttl_seconds = 300                  # how long to keep exact API turns in 
 replay_max_mb = 64                        # memory cap for those turns
 
 [limits]
+enabled = true                            # false disables spend caps and percentage alerts, keeping usage records
 user_daily_usd = 5.00                     # per user per day (0 blocks)
 monthly_usd = 100.00                      # all users together per month (0 blocks)
 notice = "reply"                          # limit notices: "reply" in the channel, or "dm"
@@ -129,7 +130,7 @@ status = "online"                         # online, idle, dnd, or invisible
 custom_status = "@mention me to ask"      # up to 128 characters ("" for none)
 
 [log]
-level = "info"                            # debug, info, warn, or error (debug logs message text and model output)
+level = "info"                            # debug, info, warn, or error
 
 [health]
 ping_url = ""                             # e.g. a Healthchecks.io URL, pinged every 5 min while connected

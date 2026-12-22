@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::{
+    App,
+    app::{Channel, strip},
+    gateway::presence,
+    rest::Error,
+};
+use anyhow::Result;
+use async_trait::async_trait;
+use clanker_core::{
+    V,
+    config::{Tier, id},
+    engine::Platform,
+    json,
+    provider::Frame,
+    render::{cut, plain, split, units},
+    replay::Chain,
+    string,
+};
+use reqwest::Method;
+use std::{
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::Duration,
+};
+use tokio::sync::{Mutex, watch};
+
+pub struct Reply {
+    pub app: Arc<App>,
+    pub msg: V,
+    pub starter: Option<V>,
+    pub thread: bool,
+    pub batch: bool,
+    output: Mutex<Output>,
+}
+struct Output {
+    channel: String,
+    thread: bool,
+    moving: bool,
+    ids: Vec<String>,
+    parts: Vec<String>,
+}
+impl Reply {
+    pub fn new(app: Arc<App>, msg: V, starter: Option<V>, thread: bool, batch: bool) -> Self {
+        let channel = string(&msg["channel_id"]).into();
+        let moving = !thread
+            && msg["guild_id"].is_string()
+            && app.engine.settings.config.replies.thread_after_chars > 0;
+        Self {
+            app,
+            msg,
+            starter,
+            thread,
+            batch,
+            output: Mutex::new(Output {
+                channel,
+                thread,
+                moving,
+                ids: vec![],
+                parts: vec![],
+            }),
+        }
+    }
+    async fn move_thread(&self, out: &mut Output) {
+        out.moving = false;
+        let ch = &out.channel;
+        let key = string(&self.msg["id"]);
+        let title = plain(&strip(string(&self.msg["content"]), &self.app.bot, &[]));
+        let name = if title.is_empty() {
+            "Clanker"
+        } else {
+            cut(&title, 100)
+        };
+        let Ok(v) = self
+            .app
+            .rest
+            .call(
+                Method::POST,
+                &format!("/channels/{ch}/messages/{key}/threads"),
+                json!({"name":name}),
+            )
+            .await
+        else {
+            return;
+        };
+        let Some(thread) = v["id"].as_str().filter(|k| id(k)) else {
+            return;
+        };
+        for mid in &out.ids {
+            let _ = self
+                .app
+                .rest
+                .call(
+                    Method::DELETE,
+                    &format!("/channels/{ch}/messages/{mid}"),
+                    V::Null,
+                )
+                .await;
+        }
+        self.app.state.lock().unwrap().channels.insert(
+            thread.into(),
+            Channel {
+                owner: self.app.bot.clone(),
+                parent: ch.clone(),
+                guild: string(&self.msg["guild_id"]).into(),
+                name: name.into(),
+                kind: 11,
+            },
+        );
+        out.ids.clear();
+        out.parts.clear();
+        out.channel = thread.into();
+        out.thread = true;
+    }
+    async fn render(
+        &self,
+        text: &str,
+        status: &str,
+        finalized: bool,
+        notice: bool,
+    ) -> Result<Vec<String>> {
+        let mut out = self.output.lock().await;
+        let limit = self.app.engine.settings.config.replies.thread_after_chars;
+        if out.moving && !notice && units(text.trim()) > limit {
+            self.move_thread(&mut out).await
+        }
+        let mut text = if out.moving && !finalized {
+            String::new()
+        } else {
+            text.trim().to_owned()
+        };
+        if !status.trim().is_empty() {
+            text += &format!("\n-# {status}")
+        }
+        let parts = split(&text, 4000);
+        let guild = self.msg["guild_id"].as_str();
+        for (i, part) in parts.iter().enumerate() {
+            if out.parts.get(i) == Some(part) {
+                continue;
+            }
+            let reply = if out.thread {
+                None
+            } else if i == 0 {
+                self.msg["id"].as_str()
+            } else {
+                Some(out.ids[i - 1].as_str())
+            };
+            let edit = out.ids.get(i).map(String::as_str);
+            let send = |body| {
+                self.app.rest.send(
+                    &out.channel,
+                    guild,
+                    reply,
+                    edit,
+                    body,
+                    !out.thread && i == 0 && guild.is_some(),
+                )
+            };
+            let mid = match send(part).await {
+                Err(e)
+                    if e.downcast_ref::<Error>()
+                        .is_some_and(|e| e.1 == "CONTENT_BLOCKED") =>
+                {
+                    send("_(Part of this reply was blocked by the server's content filter.)_")
+                        .await?
+                }
+                other => other?,
+            };
+            if i == out.ids.len() {
+                out.ids.push(mid);
+                out.parts.push(part.clone())
+            } else {
+                out.parts[i] = part.clone()
+            }
+        }
+        if finalized {
+            while out.ids.len() > parts.len() {
+                let id = out.ids.pop().unwrap();
+                out.parts.pop();
+                let _ = self
+                    .app
+                    .rest
+                    .call(
+                        Method::DELETE,
+                        &format!("/channels/{}/messages/{id}", out.channel),
+                        V::Null,
+                    )
+                    .await;
+            }
+            if notice {
+                for id in &out.ids {
+                    self.app.engine.notice(id.clone())
+                }
+            }
+        }
+        Ok(out.ids.clone())
+    }
+}
+#[async_trait]
+impl Platform for Reply {
+    async fn authorize(&self, turn: &clanker_core::engine::Turn) -> Result<Option<Vec<String>>> {
+        let roles = if let Some(g) = &turn.guild {
+            self.app.member(g, &turn.user).await
+        } else {
+            turn.roles.clone()
+        };
+        let c = &self.app.engine.settings.config;
+        let allowed = self.app.engine.store.lock().unwrap().policy(c)?.allowed(
+            c,
+            &turn.user,
+            turn.guild.as_deref(),
+            &roles,
+        );
+        Ok(allowed.then_some(roles))
+    }
+    async fn history(&self, tier: &Tier, replay: bool) -> Result<Option<Chain>> {
+        match self.build(tier, replay).await? {
+            None if replay => self.build(tier, false).await,
+            v => Ok(v),
+        }
+    }
+    async fn stream(&self, mut rx: watch::Receiver<Frame>) {
+        let mut tick = tokio::time::interval(Duration::from_secs(8));
+        let mut edit = tokio::time::interval(Duration::from_millis(1500));
+        edit.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut dirty = false;
+        loop {
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() { break }
+                    dirty = true
+                }
+                _ = edit.tick(), if dirty => {
+                    let f = rx.borrow_and_update().clone();
+                    let _ = self.render(&f.text, &f.status, false, false).await;
+                    dirty = false;
+                }
+                _ = tick.tick() => {
+                    let output = self.output.lock().await;
+                    if output.ids.is_empty() {
+                        let path = format!("/channels/{}/typing", output.channel);
+                        let _ = self.app.rest.call(Method::POST, &path, V::Null).await;
+                    }
+                }
+            }
+        }
+    }
+    async fn finish(&self, text: &str, notice: bool) -> Result<Vec<String>> {
+        let ids = self.render(text, "", true, notice).await?;
+        if self.batch && !notice {
+            self.app
+                .state
+                .lock()
+                .unwrap()
+                .inserted
+                .entry(string(&self.msg["channel_id"]).into())
+                .or_default()
+                .push((string(&self.msg["id"]).into(), ids.clone()));
+        }
+        Ok(ids)
+    }
+    async fn react(&self, emoji: &str) {
+        let emoji = emoji.replace('\u{fe0f}', "");
+        let path = format!(
+            "/channels/{}/messages/{}/reactions/{}/@me",
+            string(&self.msg["channel_id"]),
+            string(&self.msg["id"]),
+            percent_encoding::utf8_percent_encode(&emoji, percent_encoding::NON_ALPHANUMERIC)
+        );
+        let _ = self.app.rest.call(Method::PUT, &path, V::Null).await;
+    }
+    async fn dm(&self, user: &str, text: &str) -> Result<()> {
+        self.app.rest.dm(user, text).await
+    }
+    fn presence(&self, text: String) {
+        self.app.presence.send_replace(presence(
+            &self.app.engine.settings.config.presence.status,
+            &text,
+        ));
+    }
+    fn state(&self) -> String {
+        if self.app.connected.load(Relaxed) {
+            "connected"
+        } else {
+            "disconnected"
+        }
+        .into()
+    }
+}

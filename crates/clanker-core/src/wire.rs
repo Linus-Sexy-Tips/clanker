@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::{
+    V, array,
+    config::{Config, Tier},
+    json, string,
+};
+use anyhow::{Result, ensure};
+use std::collections::BTreeMap;
+fn definitions(c: &Config, t: &Tier, nw: bool) -> Vec<V> {
+    let mut tools = vec![];
+    let (s, f) = (&c.tools.web_search, &c.tools.web_fetch);
+    for (name, limit, key, desc, a, b) in [
+        (
+            "web_search",
+            t.searches,
+            "query",
+            "Search the web for current information.",
+            &s.allowed_domains,
+            &s.blocked_domains,
+        ),
+        (
+            "web_fetch",
+            t.fetches,
+            "url",
+            "Read an exact URL from this conversation or search results.",
+            &f.allowed_domains,
+            &f.blocked_domains,
+        ),
+    ] {
+        if limit == 0 {
+            continue;
+        }
+        let mut tool = if c.tools.provider == "exa" {
+            let schema =
+                json!({"type":"object","properties":{(key):{"type":"string"}},"required":[key]});
+            if nw {
+                json!({"type":"function","function":{"name":name,"description":desc,"parameters":schema}})
+            } else {
+                json!({"name":name,"description":desc,"input_schema":schema})
+            }
+        } else {
+            let mut x = json!({"name":name,"type":format!("{name}_20260318"),"max_uses":limit,"allowed_callers":["direct"]});
+            if !a.is_empty() {
+                x["allowed_domains"] = json!(a)
+            }
+            if !b.is_empty() {
+                x["blocked_domains"] = json!(b)
+            }
+            if key == "url" {
+                x["max_content_tokens"] = json!(f.max_content_tokens);
+                if f.citations {
+                    x["citations"] = json!({"enabled":true})
+                }
+            } else if let Some(loc) = &s.user_location {
+                let mut l = json!(loc);
+                l.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+                l["type"] = json!("approximate");
+                x["user_location"] = l
+            }
+            x
+        };
+        tools.push(tool.take())
+    }
+    tools
+}
+fn chat_messages(system: &str, messages: &[V]) -> Vec<V> {
+    let mut out = vec![json!({"role":"system","content":system})];
+    for msg in messages {
+        let mut parts = vec![];
+        let mut calls = vec![];
+        let mut thought = vec![];
+        for b in array(&msg["content"]) {
+            match string(&b["type"]){
+ "text"=>parts.push(json!({"type":"text","text":b["text"]})),
+ "image"=>parts.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",string(&b["source"]["media_type"]),string(&b["source"]["data"]))}})),
+ "thinking"=>thought.push(string(&b["thinking"])),
+ "tool_use"=>calls.push(json!({"id":b["id"],"type":"function","function":{"name":b["name"],"arguments":b["input"].to_string()}})),
+ "tool_result"=>out.push(json!({"role":"tool","tool_call_id":b["tool_use_id"],"content":b["content"]})),_=>{}
+ }
+        }
+        if parts.is_empty() && calls.is_empty() {
+            continue;
+        }
+        let content = if parts.is_empty() {
+            V::Null
+        } else if parts.iter().all(|p| p["type"] == "text") {
+            json!(
+                parts
+                    .iter()
+                    .map(|p| string(&p["text"]))
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            )
+        } else {
+            json!(parts)
+        };
+        let mut m = json!({"role":msg["role"],"content":content});
+        if !thought.is_empty() {
+            m["reasoning_content"] = json!(thought.join("\n\n"))
+        }
+        if !calls.is_empty() {
+            m["tool_calls"] = json!(calls)
+        }
+        out.push(m)
+    }
+    out
+}
+pub fn body(c: &Config, t: &Tier, messages: &[V], checkpoint: usize) -> V {
+    let nw = t.provider == "neuralwatt";
+    let tools = definitions(c, t, nw);
+    let mut b = json!({"model":t.model,"max_tokens":t.max_tokens,"stream":true});
+    if !tools.is_empty() {
+        b["tools"] = json!(tools)
+    }
+    if nw {
+        b["messages"] = json!(chat_messages(&t.system, messages));
+        b["stream_options"] = json!({"include_usage":true});
+        b["reasoning_effort"] = json!(t.effort)
+    } else {
+        b["thinking"] = json!({"type":"adaptive","display":"omitted"});
+        b["output_config"] = json!({"effort":t.effort});
+        b["system"] = json!([{"type":"text","text":t.system,"cache_control":{"type":"ephemeral","ttl":c.cache.system_ttl}}]);
+        b["cache_control"] = json!({"type":"ephemeral"});
+        b["messages"] = json!(messages);
+        if checkpoint > 0
+            && let Some(m) = b["messages"].as_array_mut().unwrap()[..checkpoint]
+                .iter_mut()
+                .rev()
+                .find(|m| m["role"] == "user")
+            && let Some(last) = m["content"].as_array_mut().and_then(|a| a.last_mut())
+        {
+            last["cache_control"] = json!({"type":"ephemeral"})
+        }
+    }
+    b
+}
+#[derive(Default)]
+pub struct Stream {
+    pub usage: V,
+    pub blocks: Vec<V>,
+    pub text: String,
+    pub stop: String,
+    pub done: bool,
+    pub status: String,
+    partial: BTreeMap<usize, String>,
+    calls: BTreeMap<usize, V>,
+    thought: String,
+}
+fn append(v: &mut V, x: &V) {
+    if let V::String(s) = v {
+        s.push_str(string(x))
+    } else {
+        *v = json!(string(x))
+    }
+}
+impl Stream {
+    fn merge(&mut self, v: &V) {
+        if let Some(o) = v.as_object() {
+            for (k, x) in o {
+                if !x.is_null() {
+                    self.usage[k] = x.clone()
+                }
+            }
+        }
+    }
+    pub fn line(&mut self, line: &str, nw: bool) -> Result<()> {
+        if nw
+            && let Some(raw) = line.strip_prefix(": cost ")
+            && let Ok(v) = serde_json::from_str::<V>(raw)
+        {
+            self.usage["request_cost_usd"] = v["request_cost_usd"].clone()
+        }
+        if nw
+            && let Some(raw) = line.strip_prefix(": energy ")
+            && let Ok(v) = serde_json::from_str::<V>(raw)
+        {
+            tracing::info!(
+                joules = v["energy_joules"].as_f64(),
+                kwh = v["energy_kwh"].as_f64(),
+                "energy"
+            )
+        }
+        let Some(raw) = line.strip_prefix("data:").map(str::trim) else {
+            return Ok(());
+        };
+        if raw == "[DONE]" {
+            self.done = true;
+            return Ok(());
+        }
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let v: V = serde_json::from_str(raw)?;
+        ensure!(v["error"].is_null(), "stream error");
+        if nw {
+            self.merge(&v["usage"]);
+            let choice = &v["choices"][0];
+            let d = &choice["delta"];
+            self.text += string(&d["content"]);
+            self.thought += d["reasoning_content"]
+                .as_str()
+                .unwrap_or(string(&d["reasoning"]));
+            for call in array(&d["tool_calls"]) {
+                let i = call["index"].as_u64().unwrap_or(0) as usize;
+                let b = self
+                    .calls
+                    .entry(i)
+                    .or_insert_with(|| json!({"type":"tool_use","id":format!("call_{i}")}));
+                if call["id"].is_string() {
+                    b["id"] = call["id"].clone()
+                }
+                append(&mut b["name"], &call["function"]["name"]);
+                *self.partial.entry(i).or_default() += string(&call["function"]["arguments"]);
+            }
+            if let Some(stop) = choice["finish_reason"].as_str() {
+                self.stop = match stop {
+                    "stop" => "end_turn",
+                    "length" => "max_tokens",
+                    "tool_calls" => "tool_use",
+                    "content_filter" => "refusal",
+                    x => x,
+                }
+                .into()
+            }
+            return Ok(());
+        }
+        let i = v["index"].as_u64().unwrap_or(0) as usize;
+        let d = &v["delta"];
+        match string(&v["type"]) {
+            "message_start" => self.merge(&v["message"]["usage"]),
+            "content_block_start" => {
+                ensure!(i == self.blocks.len(), "block order");
+                let b = &v["content_block"];
+                self.text += string(&b["text"]);
+                self.blocks.push(b.clone());
+                self.status.clear();
+            }
+            "content_block_delta" => {
+                let b = self
+                    .blocks
+                    .get_mut(i)
+                    .ok_or_else(|| anyhow::anyhow!("bad index"))?;
+                match string(&d["type"]) {
+                    "text_delta" => {
+                        self.text += string(&d["text"]);
+                        append(&mut b["text"], &d["text"])
+                    }
+                    "thinking_delta" => append(&mut b["thinking"], &d["thinking"]),
+                    "signature_delta" => append(&mut b["signature"], &d["signature"]),
+                    "input_json_delta" => {
+                        *self.partial.entry(i).or_default() += string(&d["partial_json"])
+                    }
+                    "citations_delta" => {
+                        if !b["citations"].is_array() {
+                            b["citations"] = json!([])
+                        }
+                        b["citations"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(d["citation"].clone());
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                if let Some(s) = self.partial.remove(&i)
+                    && !s.is_empty()
+                {
+                    let b = self
+                        .blocks
+                        .get_mut(i)
+                        .ok_or_else(|| anyhow::anyhow!("invalid block index"))?;
+                    b["input"] = serde_json::from_str(&s).unwrap_or(json!({}));
+                    self.status = status(b);
+                }
+            }
+            "message_delta" => {
+                self.merge(&v["usage"]);
+                if let Some(reason) = d["stop_reason"].as_str() {
+                    self.stop = reason.into()
+                }
+            }
+            "message_stop" => self.done = true,
+            _ => {}
+        }
+        Ok(())
+    }
+    pub fn finish(&mut self, nw: bool) {
+        if nw {
+            if !self.thought.is_empty() {
+                self.blocks
+                    .push(json!({"type":"thinking","thinking":self.thought}))
+            }
+            if !self.text.is_empty() {
+                self.blocks.push(json!({"type":"text","text":self.text}))
+            }
+            for (i, mut b) in std::mem::take(&mut self.calls) {
+                b["input"] = serde_json::from_str(self.partial.get(&i).map_or("", String::as_str))
+                    .unwrap_or(json!({}));
+                self.blocks.push(b)
+            }
+        }
+    }
+}
+pub fn status(tool: &V) -> String {
+    let x = &tool["input"];
+    match string(&tool["name"]) {
+        "web_search" => format!(
+            "🔎 searching: {}",
+            crate::render::plain(crate::render::cut(string(&x["query"]), 160))
+        ),
+        "web_fetch" => format!(
+            "📄 reading: {}",
+            url::Url::parse(string(&x["url"]))
+                .ok()
+                .and_then(|u| u.host_str().map(String::from))
+                .unwrap_or_default()
+        ),
+        _ => String::new(),
+    }
+}

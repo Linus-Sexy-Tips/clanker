@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use clanker_core::{
+    commands::{Command, execute, parse, target},
+    config::{Cache, Config, Settings},
+    exa::{Web, valid},
+    json,
+    render::{Sources, split, units},
+    replay::{Chain, Replay, session},
+    spend::*,
+    store::{Row, Store},
+};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+fn load(extra: &str) -> Settings {
+    Settings::parse(&format!("owner_id='1'\n{extra}"), Path::new("/config")).unwrap()
+}
+#[test]
+fn example_and_defaults() {
+    let a = Settings::parse(
+        include_str!("../../../clanker.example.toml"),
+        Path::new("/config"),
+    )
+    .unwrap();
+    let b = load("");
+    assert_eq!(
+        a.tier(false, None).fingerprint,
+        b.tier(false, None).fingerprint
+    );
+    assert_eq!(b.tier(false, None).model, "claude-haiku-5-5");
+    assert_eq!(b.tier(true, None).model, "claude-sonnet-5-5");
+    assert!(b.config.limits.enabled);
+    assert_eq!(b.heartbeat, Path::new("/data/heartbeat"));
+    assert_eq!(b.config.presence.custom_status, "@mention me to ask");
+}
+#[test]
+fn invalid_configs() {
+    for extra in [
+        "[limits]\ntypo=true",
+        "[model]\nprovider='opencode-go'",
+        "[model]\nname='no-price'",
+        "[access]\nblocked_users=['1']",
+        "[context]\nmax_chain_tokens=95000",
+        "[tools.web_search]\nallowed_domains=['x']\nblocked_domains=['y']",
+        "[cache]\nreplay_max_mb=0",
+        "[pro]\nenabled=true\nprovider='neuralwatt'",
+        "[[limits.overrides]]\nuser='2'\nrole='3'\nuser_daily_usd=1",
+        "timezone='bad/zone'",
+    ] {
+        assert!(
+            Settings::parse(&format!("owner_id='1'\n{extra}"), Path::new(".")).is_err(),
+            "{extra}"
+        )
+    }
+}
+#[test]
+fn config_relative_paths_and_tiers() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("base"), "custom").unwrap();
+    let s=Settings::parse("owner_id='1'\n[model]\nprovider='opencode-zen'\nname='m'\nsystem_prompt_file='base'\n[pro]\nenabled=true\nmodel='m2'\n[health]\nheartbeat_file='health'\n[tools]\nprovider='exa'",dir.path()).unwrap();
+    assert_eq!(s.heartbeat, dir.path().join("health"));
+    let t = s.tier(true, Some("friendly"));
+    assert!(t.system.starts_with("custom") && t.system.ends_with("friendly"));
+    assert_eq!(t.provider, "opencode-zen");
+    assert_eq!((t.max_tokens, t.searches, t.fetches), (16000, 10, 5));
+}
+#[test]
+fn vancouver_midnights() {
+    let zone = load("timezone='America/Vancouver'").zone;
+    for ymd in [
+        "2026-04-01",
+        "2026-11-02",
+        "2026-12-31",
+        "2027-01-01",
+        "2027-07-01",
+        "2030-12-01",
+    ] {
+        let date = |time: &str| {
+            format!("{ymd}T{time}Z")
+                .parse::<jiff::Timestamp>()
+                .unwrap()
+                .to_zoned_datetime(zone.clone())
+                .date()
+                .to_string()
+        };
+        assert_ne!(date("06:59:59"), ymd);
+        assert_eq!(date("07:00:00"), ymd)
+    }
+}
+#[test]
+fn model_cost_boundaries() {
+    let p = prices(&Default::default(), "claude-haiku-5-5");
+    for (n, cost) in [(100000, 10000), (100001, 50001)] {
+        assert_eq!(
+            Usage::parse(
+                "anthropic",
+                &json!({"input_tokens":n,"output_tokens":0}),
+                p.clone()
+            )
+            .1,
+            Some(cost)
+        );
+    }
+    let (u, cost) = Usage::parse(
+        "anthropic",
+        &json!({"input_tokens":0,"output_tokens":1,"cache_creation_input_tokens":50,"cache_creation":{"ephemeral_1h_input_tokens":20,"ephemeral_5m_input_tokens":1},"server_tool_use":{"web_search_requests":2}}),
+        p,
+    );
+    assert_eq!((u.long, u.short, cost), (20, 30, Some(20009)));
+    assert_eq!(micros(&json!(0.000003), &json!(0.000007)), Some(10));
+    assert_eq!(micros(&json!(-1), &json!(0)), None);
+    assert_eq!(micros(&json!(0), &json!(0)), Some(0));
+}
+#[test]
+fn metadata_and_no_fallback() {
+    let (u, cost) = Usage::parse(
+        "opencode-go",
+        &json!({"opencode":{"tokens":{"input":20,"output":11,"cache_read":55,"cache_write_5m":3},"allowance":0.07},"cost":0.000001}),
+        None,
+    );
+    assert_eq!(
+        (u.input, u.output, u.read, u.short, cost),
+        (20, 11, 55, 3, Some(70001))
+    );
+    let (u, cost) = Usage::parse(
+        "neuralwatt",
+        &json!({"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":8,"created_cache_tokens":7}}),
+        None,
+    );
+    assert_eq!((u.input, u.read, u.short, cost), (0, 8, 2, None));
+}
+#[test]
+fn caps_disabled_preserve_spend_and_omit_marks() {
+    let mut db = Store::open(":memory:").unwrap();
+    let day = "2026-12-22";
+    let mut c = load("[limits]\nenabled=false\nmonthly_usd=1\nuser_daily_usd=0").config;
+    db.write(Row {
+        ts: 1,
+        user: "5".into(),
+        day: day.into(),
+        usage: Usage {
+            cost: 900000,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(db.totals("5", day).unwrap(), (900000, 900000));
+    assert_eq!(blocked(&db, &c, "5", day, 0).unwrap(), None);
+    assert_eq!(percent(&db, &c, day, 900000).unwrap(), None);
+    c.limits.enabled = true;
+    assert_eq!(blocked(&db, &c, "5", day, 0).unwrap(), Some("daily"));
+    for (cost, expected) in [
+        (900000, Some(80)),
+        (950000, None),
+        (1000000, Some(100)),
+        (1100000, None),
+    ] {
+        assert_eq!(percent(&db, &c, day, cost).unwrap(), expected)
+    }
+    c.limits.monthly_usd = 0.;
+    assert_eq!(blocked(&db, &c, "1", day, 10).unwrap(), Some("monthly"))
+}
+#[test]
+fn permission_precedence_and_override_caps() {
+    let s = load(
+        "[access]\nusers=['4']\nblocked_users=['3']\n[guilds.7]\neveryone=true\nroles=['9']\n[pro]\nenabled=true\nroles=['9']\n[[limits.overrides]]\nrole='9'\nuser_daily_usd=15",
+    );
+    let c = &s.config;
+    let db = Store::open(":memory:").unwrap();
+    let roles = ["9".into()];
+    let p = db.policy(c).unwrap();
+    assert!(p.allowed(c, "2", Some("7"), &[]));
+    assert!(!p.allowed(c, "2", None, &roles));
+    assert!(!p.allowed(c, "3", Some("7"), &roles));
+    assert_eq!(daily(c, "2", &roles, p.pro(c, "2", &roles)), 15000000);
+    db.change("revoke", "community", "7").unwrap();
+    db.change("remove", "user", "2").unwrap();
+    db.change("revoke", "user", "4").unwrap();
+    let p = db.policy(c).unwrap();
+    assert!(!p.allowed(c, "2", Some("7"), &[]));
+    assert!(!p.pro(c, "2", &roles));
+    assert!(p.allowed(c, "4", Some("7"), &roles));
+    assert!(!p.allowed(c, "4", None, &[]));
+}
+#[test]
+fn operator_commands_and_audit() {
+    let s = load("[pro]\nenabled=true\n[guilds.7]");
+    let db = Store::open(":memory:").unwrap();
+    let run = |user: &str, raw: &str| {
+        execute(
+            &s,
+            &db,
+            user,
+            &[],
+            parse(raw, true, target).unwrap(),
+            "connected",
+        )
+        .unwrap()
+    };
+    assert!(run("1", "help").text.contains(&s.config.source_url));
+    run("1", "admin add user <@!2>");
+    assert!(run("2", "grant community 7").audit);
+    assert!(!run("2", "revoke user 1").audit);
+    assert!(!run("2", "pro add user 2").audit);
+    assert!(run("2", "personality reset").text.contains("owner"));
+    assert!(run("2", "block user 4").audit);
+    assert!(db.policy(&s.config).unwrap().blocked.contains("4"));
+    run("2", "unblock user 4");
+    run("2", "pro add role <@&9>");
+    run("2", "grant user 4");
+    run("2", "revoke user 4");
+    run("1", "personality set Keep\n  spaces");
+    assert_eq!(run("1", "personality").text, "Keep\n  spaces");
+    assert_eq!(
+        run("1", "presence set hello   there").presence.unwrap(),
+        "hello there"
+    );
+    assert_eq!(run("1", "presence clear").presence.unwrap(), "");
+    assert_eq!(
+        run("1", "presence reset").presence.unwrap(),
+        s.config.presence.custom_status
+    );
+    for cmd in [
+        "usage",
+        "usage all",
+        "reset 2",
+        "pro",
+        "access",
+        "status",
+        "pro remove role 9",
+        "admin remove user 2",
+    ] {
+        assert!(!run("1", cmd).text.is_empty())
+    }
+    assert!(!db.policy(&s.config).unwrap().admins.contains("2"));
+    assert_eq!(
+        parse("grant role <@3>", true, target),
+        Some(Command::Invalid)
+    );
+    assert!(parse("admin advice", true, target).is_none());
+    assert!(parse("grant user 4", false, target).is_none());
+}
+#[test]
+fn replay_exact_append_invalidation_and_lifetime() {
+    let mut r = Replay::default();
+    let c = Cache::default();
+    let ch = Chain {
+        messages: vec![
+            json!({"role":"assistant","content":[{"type":"thinking","signature":"exact"}]}),
+        ],
+        session: session("1"),
+        ids: vec!["1".into()],
+        ..Default::default()
+    };
+    r.put(&c, ch.clone(), vec!["2".into(), "3".into()], "a".into());
+    assert!(r.get(&c, "2", "b").is_none());
+    let hit = r.get(&c, "3", "a").unwrap();
+    assert_eq!(hit.messages, ch.messages);
+    assert!(hit.replayed);
+    r.put(&c, (*hit).clone(), vec!["4".into()], "a".into());
+    r.invalidate("1");
+    assert!(r.get(&c, "4", "a").is_none());
+    r.put(
+        &c,
+        Chain {
+            created: Some(Instant::now() - Duration::from_secs(1201)),
+            ..ch
+        },
+        vec!["5".into()],
+        "a".into(),
+    );
+    assert!(r.get(&c, "5", "a").is_none())
+}
+#[test]
+fn exa_domain_and_provenance() {
+    let rules = ["*.bücher.example/docs".into()];
+    assert!(valid("https://a.xn--bcher-kva.example/docs/a", &rules, &[]).is_some());
+    for u in [
+        "https://bücher.example/docs/%2e%2e/x",
+        "https://bücher.example/docs2",
+        "http://10.0.0.1",
+        "https://user@bücher.example/docs",
+        "file:///tmp/a",
+    ] {
+        assert!(valid(u, &rules, &[]).is_none())
+    }
+    assert!(valid("https://bücher.example/docs/a", &[], &rules).is_none());
+    let mut tools = Config::default().tools;
+    tools.provider = "exa".into();
+    let mut web = Web::new(
+        &[
+            json!({"role":"assistant","content":[{"type":"text","text":"https://model.example"}]}),
+            json!({"role":"user","content":[{"type":"text","text":"https://human.example/path."},{"type":"tool_result","content":"https://page.example"}]}),
+        ],
+        &[],
+        1,
+        3,
+    );
+    for (url, ok) in [
+        ("https://model.example", false),
+        ("https://page.example", false),
+        ("https://human.example/path#section", true),
+        ("https://human.example/path", false),
+    ] {
+        assert_eq!(
+            web.request(&tools, &json!({"name":"web_fetch","input":{"url":url}}))
+                .is_some(),
+            ok
+        )
+    }
+}
+#[test]
+fn utf16_and_fences() {
+    let input = format!("\x60\x60\x60rs\n{}\n\x60\x60\x60", "🙂".repeat(6200));
+    let parts = split(&input, 4000);
+    assert_eq!(parts.len(), 4);
+    assert!(parts.iter().all(|p| units(p) <= 4000
+        && p.starts_with("\x60\x60\x60rs")
+        && p.ends_with("\x60\x60\x60")));
+    assert_eq!(parts.join("").matches('🙂').count(), 6200);
+    assert!(split(" \n", 4000).is_empty())
+}
+#[test]
+fn exa_citations_exclude_code_and_links() {
+    let mut s = Sources::default();
+    s.add("https://a.example/", "A");
+    s.add("https://b.example/", "B");
+    s.add("https://c.example/", "C");
+    let text = s.finish("First [3], [1][1], \x60[2]\x60, arr[2], [2](https://x.example).");
+    assert!(text.starts_with("First [1], [2], \x60[2]\x60"));
+    assert!(!text.contains("b.example"));
+    assert!(text.contains("1. [C](<https://c.example/>)"))
+}
+#[test]
+fn anthropic_citation_and_document_index() {
+    let mut s = Sources::default();
+    let mut text = String::new();
+    s.collect(&[json!({"type":"web_fetch_tool_result","content":{"url":"https://example.org","content":{"title":"Doc"}}}),json!({"type":"text","text":"yes ","citations":[{"document_index":0,"document_title":"Doc"},{"url":"https://example.org/"}]})],&mut text);
+    assert_eq!(
+        s.finish(&text),
+        "yes [1]\n\n**Sources**\n1. [Doc](<https://example.org/>)"
+    );
+}

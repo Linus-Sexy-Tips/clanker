@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use crate::{V, config::Cache};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub fn session(root: &str) -> String {
+    format!(
+        "ses_{}",
+        &hex::encode(Sha256::digest(format!("clanker:{root}")))[..24]
+    )
+}
+#[derive(Clone, Default)]
+pub struct Chain {
+    pub messages: Vec<V>,
+    pub ids: Vec<String>,
+    pub tokens: usize,
+    pub images: usize,
+    pub session: String,
+    pub replayed: bool,
+    pub created: Option<Instant>,
+    pub search_urls: Vec<String>,
+    pub anchor: Option<String>,
+}
+struct Entry {
+    chain: Arc<Chain>,
+    answers: Vec<String>,
+    fingerprint: String,
+    created: Instant,
+    last: Instant,
+    bytes: usize,
+}
+#[derive(Default)]
+pub struct Replay {
+    items: VecDeque<Entry>,
+    bytes: usize,
+}
+impl Replay {
+    pub fn invalidate(&mut self, id: &str) {
+        self.items.retain(|e| {
+            if e.chain.ids.iter().any(|i| i == id) {
+                self.bytes -= e.bytes;
+                false
+            } else {
+                true
+            }
+        })
+    }
+    pub fn sweep(&mut self, c: &Cache) {
+        let ttl = Duration::from_secs(c.replay_ttl_seconds as u64);
+        self.items.retain(|e| {
+            if e.last.elapsed() >= ttl || e.created.elapsed() >= ttl * 4 {
+                self.bytes -= e.bytes;
+                false
+            } else {
+                true
+            }
+        })
+    }
+    pub fn get(&mut self, c: &Cache, answer: &str, fp: &str) -> Option<Arc<Chain>> {
+        self.sweep(c);
+        let i = self
+            .items
+            .iter()
+            .position(|e| e.fingerprint == fp && e.answers.iter().any(|a| a == answer))?;
+        let mut e = self.items.remove(i)?;
+        e.last = Instant::now();
+        let chain = e.chain.clone();
+        self.items.push_back(e);
+        Some(chain)
+    }
+    pub fn put(&mut self, c: &Cache, mut chain: Chain, answers: Vec<String>, fingerprint: String) {
+        if c.replay_ttl_seconds == 0 || answers.is_empty() {
+            return;
+        }
+        let bytes = serde_json::to_vec(&chain.messages).unwrap().len()
+            + chain.ids.iter().map(String::len).sum::<usize>();
+        let max = c.replay_max_mb * 1024 * 1024;
+        if bytes > max {
+            return;
+        }
+        self.sweep(c);
+        while self.bytes + bytes > max || self.items.len() >= 2000 {
+            self.bytes -= self.items.pop_front().unwrap().bytes
+        }
+
+        chain.ids.extend(answers.clone());
+        chain.replayed = true;
+        let now = Instant::now();
+        let created = *chain.created.get_or_insert(now);
+        if created.elapsed() >= Duration::from_secs(c.replay_ttl_seconds as u64) * 4 {
+            return;
+        }
+        self.bytes += bytes;
+        self.items.push_back(Entry {
+            chain: Arc::new(chain),
+            answers,
+            fingerprint,
+            bytes,
+            created,
+            last: now,
+        })
+    }
+}
