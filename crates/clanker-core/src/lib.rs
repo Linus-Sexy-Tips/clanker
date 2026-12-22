@@ -4,6 +4,7 @@ pub mod commands;
 pub mod config;
 pub mod engine;
 pub mod exa;
+pub mod image;
 pub mod provider;
 pub mod render;
 pub mod replay;

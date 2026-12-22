@@ -131,6 +131,7 @@ impl Store {
     pub fn policy(&self, c: &Config) -> Result<Policy> {
         let init = |users: &[String]| users.iter().map(|id| (id.clone(), true)).collect();
         let mut p = Policy {
+            admins: c.admins.iter().cloned().collect(),
             users: init(&c.access.users),
             blocked: c.access.blocked_users.iter().cloned().collect(),
             pro_users: init(&c.pro.users),

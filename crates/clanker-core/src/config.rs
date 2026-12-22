@@ -13,6 +13,10 @@ use url::Url;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub owner_id: String,
+    #[serde(skip)]
+    pub matrix: bool,
+    #[serde(skip)]
+    pub admins: Vec<String>,
     pub api_url: String,
     pub gateway_url: Option<String>,
     pub timezone: String,
@@ -37,6 +41,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             owner_id: Default::default(),
+            matrix: false,
+            admins: vec![],
             api_url: "https://api.fluxer.app/v1".into(),
             gateway_url: Default::default(),
             timezone: "UTC".into(),
@@ -398,9 +404,17 @@ pub struct Tier {
 }
 impl Settings {
     pub fn parse(text: &str, dir: &Path) -> Result<Self> {
-        let mut c: Config = toml::from_str(text).map_err(|e: toml::de::Error| {
+        let c: Config = toml::from_str(text).map_err(|e: toml::de::Error| {
             anyhow::anyhow!("invalid TOML or config key at {:?}", e.span())
         })?;
+        Self::validate(c, dir, id, id)
+    }
+    pub fn validate(
+        mut c: Config,
+        dir: &Path,
+        id: fn(&str) -> bool,
+        group_id: fn(&str) -> bool,
+    ) -> Result<Self> {
         let zone = TimeZone::get(&c.timezone)?;
         ensure!(
             id(&c.owner_id) && !c.access.blocked_users.contains(&c.owner_id),
@@ -408,7 +422,7 @@ impl Settings {
         );
         for (key, g) in &c.guilds {
             ensure!(
-                id(key) && g.roles.iter().chain(&g.channels).all(|x| id(x)),
+                group_id(key) && g.roles.iter().chain(&g.channels).all(|x| id(x)),
                 "invalid guild IDs"
             )
         }
@@ -646,7 +660,6 @@ impl Settings {
         })
     }
     pub fn tier(&self, pro: bool, personality: Option<&str>) -> Tier {
-        use sha2::{Digest, Sha256};
         let c = &self.config;
         let m = &c.model;
         let p = &c.pro;
@@ -700,6 +713,7 @@ impl Settings {
             "\n\n## Personality and style\n\n{}",
             personality.unwrap_or(&self.personality).trim()
         );
+        use sha2::{Digest, Sha256};
         let fingerprint = hex::encode(Sha256::digest(
             serde_json::to_vec(&(
                 &provider,

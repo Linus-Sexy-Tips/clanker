@@ -18,6 +18,7 @@ pub fn session(root: &str) -> String {
 pub struct Chain {
     pub messages: Vec<V>,
     pub ids: Vec<String>,
+    pub authors: Vec<String>,
     pub tokens: usize,
     pub images: usize,
     pub session: String,

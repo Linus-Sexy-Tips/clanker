@@ -40,6 +40,7 @@ pub trait Platform: Sync {
     async fn dm(&self, user: &str, text: &str) -> Result<()>;
     fn presence(&self, text: String);
     fn state(&self) -> String;
+    fn customize(&self, _tier: &mut Tier) {}
 }
 pub struct Engine {
     pub settings: Settings,
@@ -304,7 +305,8 @@ impl Engine {
 
             (policy.pro(c, user, &r.roles), db.setting("personality")?)
         };
-        let t = s.tier(pro, personality.as_deref());
+        let mut t = s.tier(pro, personality.as_deref());
+        p.customize(&mut t);
         let cap = spend::daily(c, user, &r.roles, pro);
         let account = Account {
             engine: self,

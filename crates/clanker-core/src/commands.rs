@@ -117,6 +117,7 @@ pub fn execute(
 ) -> Result<Answer> {
     let c = &s.config;
     let p = db.policy(c)?;
+    let groups = if c.matrix { "rooms" } else { "communities" };
     let owner = user == c.owner_id;
     let operator = owner || p.admins.contains(user);
     let pro = p.pro(c, user, roles);
@@ -188,6 +189,9 @@ pub fn execute(
             {
                 return reply("Only the owner can do that.");
             }
+            if op == "admin-remove" && c.admins.contains(&id) {
+                return reply("Remove that admin from the config first.");
+            }
             if k == "user" {
                 if id == c.owner_id && !matches!(op.as_str(), "add" | "remove") {
                     return reply("The owner always has access.");
@@ -203,7 +207,11 @@ pub fn execute(
                 }
             }
             if k == "community" && !c.guilds.contains_key(&id) {
-                return reply("List that community in the config first.");
+                return reply(if c.matrix {
+                    "List that room in the config first."
+                } else {
+                    "List that community in the config first."
+                });
             }
             let tier = matches!(op.as_str(), "add" | "remove");
             if tier && !c.pro.enabled {
@@ -220,6 +228,11 @@ pub fn execute(
                 "remove" => "removed from pro",
                 "admin-add" => "added as admin",
                 _ => "removed as admin",
+            };
+            let k = if c.matrix && k == "community" {
+                "room"
+            } else {
+                &k
             };
             format!("{k} {id} was {result}.")
         }
@@ -250,7 +263,12 @@ pub fn execute(
                     label(&t.provider),
                     c.source_url
                 );
-                if operator {
+                if c.matrix {
+                    h += "\nEnd-to-end encryption (E2EE) ends at Clanker. I send decrypted prompts and attachments to the configured model provider and queries and URLs to the search provider.";
+                }
+                if operator && c.matrix {
+                    h += "\nstatus, usage all, access, grant/revoke user|room <id>, block/unblock user <id>, pro, pro add/remove user <id>."
+                } else if operator {
                     h += "\nstatus, usage all, access, grant/revoke user|role|community <id>, block/unblock user <id>, pro, pro add/remove user|role <id>."
                 }
                 if owner {
@@ -292,7 +310,7 @@ pub fn execute(
                     "n/a".into()
                 };
                 format!(
-                    "Clanker {} • {status}\n{} / {} ({}){pro} • Web {web} • {} communities\nToday: {calls} calls, {}, {cache} cache hits, {search} searches, {fetch} fetches\nMonth: {}{monthly}",
+                    "Clanker {} • {status}\n{} / {} ({}){pro} • Web {web} • {} {groups}\nToday: {calls} calls, {}, {cache} cache hits, {search} searches, {fetch} fetches\nMonth: {}{monthly}",
                     env!("CARGO_PKG_VERSION"),
                     label(&t.provider),
                     t.model,
@@ -324,32 +342,48 @@ pub fn execute(
                         .into_iter()
                         .partition(|(r, _)| c.guilds.contains_key(r));
                     text = format!(
-                        "**Access**\nAdmins: {}\nBlocked: {}\nUsers: {}\nRoles: {}\nCommunities: {}\nRevoked users: {}\nRevoked roles: {}\nRevoked communities: {}",
+                        "**Access**\nAdmins: {}\nBlocked: {}\nUsers: {}",
                         list(p.admins.iter()),
                         list(p.blocked.iter()),
-                        members(&p.users, true),
-                        members(&other, true),
-                        members(&groups, true),
-                        members(&p.users, false),
-                        members(&other, false),
-                        members(&groups, false)
+                        members(&p.users, true)
                     );
+                    if c.matrix {
+                        text.push_str(&format!(
+                            "\nRooms: {}\nRevoked users: {}\nRevoked rooms: {}",
+                            members(&groups, true),
+                            members(&p.users, false),
+                            members(&groups, false)
+                        ));
+                    } else {
+                        text.push_str(&format!("\nRoles: {}\nCommunities: {}\nRevoked users: {}\nRevoked roles: {}\nRevoked communities: {}",members(&other,true),members(&groups,true),members(&p.users,false),members(&other,false),members(&groups,false)));
+                    }
                 }
                 if c.pro.enabled || key == "pro" {
                     if !c.pro.enabled {
                         return reply("The pro tier is off.");
                     }
                     let tier = s.tier(true, None);
-                    text += &format!(
-                        "\n**Pro** — {} / {} at {} effort\nUsers: {}\nRoles: {}\nRemoved users: {}\nRemoved roles: {}",
-                        tier.provider,
-                        tier.model,
-                        tier.effort,
-                        members(&p.pro_users, true),
-                        members(&p.pro_roles, true),
-                        members(&p.pro_users, false),
-                        members(&p.pro_roles, false)
-                    )
+                    if c.matrix {
+                        text.push_str(&format!(
+                            "\n**Pro** — {} / {} at {} effort\nUsers: {}\nRemoved users: {}",
+                            tier.provider,
+                            tier.model,
+                            tier.effort,
+                            members(&p.pro_users, true),
+                            members(&p.pro_users, false)
+                        ));
+                    } else {
+                        text += &format!(
+                            "\n**Pro** — {} / {} at {} effort\nUsers: {}\nRoles: {}\nRemoved users: {}\nRemoved roles: {}",
+                            tier.provider,
+                            tier.model,
+                            tier.effort,
+                            members(&p.pro_users, true),
+                            members(&p.pro_roles, true),
+                            members(&p.pro_users, false),
+                            members(&p.pro_roles, false)
+                        )
+                    }
                 }
                 text
             }

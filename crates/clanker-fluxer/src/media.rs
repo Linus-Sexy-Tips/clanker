@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use clanker_core::{V, json, string};
+use clanker_core::image::patches;
+use clanker_core::{V, string};
 use std::{net::IpAddr, time::Duration};
 use url::Url;
 
@@ -92,7 +92,7 @@ async fn bytes(api: &Url, mut url: Url, limit: usize) -> Result<Vec<u8>> {
     bail!("too many redirects")
 }
 fn candidate(a: &V, count: usize) -> Result<(Url, usize)> {
-    let limit = (5 * 1024 * 1024).min(64 * 1024 * 1024 / count.max(1));
+    let limit = clanker_core::image::limit(count);
     ensure!(
         matches!(
             string(&a["content_type"]).split(';').next(),
@@ -105,14 +105,6 @@ fn candidate(a: &V, count: usize) -> Result<(Url, usize)> {
     );
     let url = Url::parse(a["url"].as_str().unwrap_or(string(&a["proxy_url"])))?;
     Ok((url, limit))
-}
-fn patches(w: usize, h: usize) -> usize {
-    if w == 0 || h == 0 {
-        return 4800;
-    }
-    let edge = w.max(h).max(2576);
-    let side = |x: usize| (x * 2576).div_ceil(edge).div_ceil(28);
-    (side(w) * side(h)).min(4784)
 }
 pub fn estimated(a: &V, count: usize) -> Option<usize> {
     candidate(a, count).ok()?;
@@ -128,24 +120,7 @@ pub async fn image(api: &str, a: &V, count: usize) -> Result<(V, usize)> {
         bytes(&Url::parse(api)?, url, limit),
     )
     .await??;
-    let size = imagesize::blob_size(&data)?;
-    let (w, h) = (size.width, size.height);
-    ensure!(
-        (1..=8000).contains(&w) && (1..=8000).contains(&h),
-        "invalid dimensions"
-    );
-    let mime = match data.as_slice() {
-        [137, 80, 78, 71, ..] => "image/png",
-        [255, 216, 255, ..] => "image/jpeg",
-        [71, 73, 70, 56, ..] => "image/gif",
-        [82, 73, 70, 70, ..] => "image/webp",
-        _ => bail!("invalid type"),
-    };
-
-    Ok((
-        json!({"type":"image","source":{"type":"base64","media_type":mime,"data":STANDARD.encode(data)}}),
-        patches(w, h),
-    ))
+    clanker_core::image::block(data)
 }
 #[cfg(test)]
 mod tests {

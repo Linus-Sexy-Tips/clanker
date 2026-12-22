@@ -7,7 +7,6 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-base64.workspace = true
 futures-util.workspace = true
 jiff.workspace = true
 regex.workspace = true
@@ -19,7 +18,6 @@ url.workspace = true
 clanker-core = { path = "../clanker-core" }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 uuid = {version = "1", features = ["v4"] }
-imagesize = { version = "0.15", default-features = false, features = ["gif","png","jpeg","webp"] }
 percent-encoding = "2"
 
 [[bin]]

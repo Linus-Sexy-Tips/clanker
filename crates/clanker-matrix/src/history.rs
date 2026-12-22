@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+use crate::{
+    app::fetch,
+    event::{Message, Trust},
+    media,
+    reply::Reply,
+};
+use anyhow::{Result, ensure};
+use clanker_core::{
+    config::Tier,
+    json,
+    replay::{Chain, session},
+    string,
+};
+use matrix_sdk::{
+    room::{IncludeRelations, RelationsOptions},
+    ruma::{EventId, events::relation::RelationType},
+};
+use std::collections::HashSet;
+
+impl Reply {
+    async fn relations(&self, id: &str, kind: RelationType, limit: usize) -> Result<Vec<Message>> {
+        let opts = RelationsOptions {
+            include_relations: IncludeRelations::RelationsOfType(kind),
+            limit: Some(u32::try_from(limit)?.into()),
+            ..Default::default()
+        };
+        self.room
+            .relations(EventId::parse(id)?, opts)
+            .await?
+            .chunk
+            .iter()
+            .map(Message::read)
+            .collect()
+    }
+    async fn parents(&self, limit: usize) -> Result<Vec<Message>> {
+        let mut out = vec![self.msg.clone()];
+        if let Some(root) = self.msg.thread() {
+            let history = self
+                .relations(root, RelationType::Thread, limit + 1)
+                .await?;
+            let at = history
+                .iter()
+                .position(|m| m.id() == self.msg.id())
+                .ok_or_else(|| anyhow::anyhow!("missing payer"))?;
+            let mut history = history;
+            let older = history.split_off(at + 1);
+            // A previous payer's answer can land after this payer posted.
+            // Only insert the bot's explicit replies to earlier requests.
+            for older_msg in older {
+                if older_msg.thread() != Some(root) || !older_msg.regular() {
+                    continue;
+                }
+                let replies = history[..at].iter().filter(|reply| {
+                    reply.sender() == self.app.config.user_id
+                        && reply.thread() == Some(root)
+                        && reply.parent() == Some(older_msg.id())
+                        && reply.regular()
+                });
+                out.extend(replies.cloned());
+                out.push(older_msg);
+            }
+            out.push(fetch(&self.room, root).await?);
+        }
+        let mut seen = HashSet::new();
+        while out.len() <= limit {
+            let Some(id) = out.last().and_then(Message::parent) else {
+                break;
+            };
+            if !seen.insert(id.to_owned()) {
+                break;
+            }
+            let Ok(prev) = fetch(&self.room, id).await else {
+                break;
+            };
+            if !prev.regular() || prev.time() < self.boundary {
+                break;
+            }
+            out.push(prev);
+        }
+        Ok(out)
+    }
+    async fn assistant(&self, m: &Message) -> String {
+        // A replacement is a separate event. On cache misses retrieve the
+        // author's latest edit, otherwise a streamed draft becomes history.
+        if let Ok(edits) = self.relations(m.id(), RelationType::Replacement, 10).await {
+            for edit in edits {
+                if edit.sender() == m.sender()
+                    && edit.invalidates() == Some(m.id())
+                    && let Some(text) = edit.content()["m.new_content"]["body"].as_str()
+                {
+                    return text.into();
+                }
+            }
+        }
+        m.body().into()
+    }
+    pub async fn build(&self, t: &Tier, replay: bool) -> Result<Option<Chain>> {
+        let engine = &self.app.engine;
+        let c = &engine.settings.config;
+        let limit = c.context.max_messages;
+        let history = self.parents(limit).await?;
+        if history.len() > limit {
+            return Ok(None);
+        }
+        let mut chain = Chain::default();
+        let mut add = vec![];
+        for m in history {
+            if !m.regular()
+                || m.time() < self.boundary
+                || engine.notices.lock().unwrap().contains_key(m.id())
+            {
+                continue;
+            }
+            if m.trust == Trust::Plain && self.room.encryption_state().is_encrypted() {
+                continue;
+            }
+            let bot = m.sender() == self.app.config.user_id;
+            if bot && replay {
+                let hit = engine
+                    .replay
+                    .lock()
+                    .unwrap()
+                    .get(&c.cache, m.id(), &t.fingerprint);
+                if let Some(hit) = hit
+                    && hit.ids.len() + add.len() <= limit
+                    && hit.tokens < t.chain
+                {
+                    let mut allowed = true;
+                    for author in &hit.authors {
+                        if !self.app.allowed(&self.room, author, self.dm).await? {
+                            allowed = false;
+                            break;
+                        }
+                    }
+                    if allowed {
+                        chain = (*hit).clone();
+                        chain.anchor = Some(m.id().into());
+                        break;
+                    }
+                }
+            }
+            if !bot
+                && (!m
+                    .trust
+                    .allows(false, self.app.config.e2ee.strict_verification)
+                    || !self.app.allowed(&self.room, m.sender(), self.dm).await?)
+            {
+                continue;
+            }
+            add.push((bot, m));
+        }
+        ensure!(
+            add.first().is_some_and(|(_, m)| m.id() == self.msg.id()),
+            "payer unavailable"
+        );
+        if chain.session.is_empty() {
+            chain.session = session(add.last().unwrap().1.id());
+        }
+        for (bot, m) in add.into_iter().rev() {
+            let mut blocks = Vec::new();
+            let mut label = if bot {
+                self.assistant(&m).await
+            } else {
+                let time = jiff::Timestamp::from_millisecond(m.time())?
+                    .to_zoned_datetime(engine.settings.zone.clone());
+                let context = if m.id() == self.msg.id() {
+                    format!(
+                        "[Context: Matrix {}, {}]\n",
+                        if self.dm { "direct message" } else { "room" },
+                        time.strftime("%A, %Y-%m-%d")
+                    )
+                } else {
+                    String::new()
+                };
+                let body = m.body().replace('<', "&lt;").replace('>', "&gt;");
+                format!(
+                    "{context}[{} · {}]\n<message>{body}</message>",
+                    m.sender(),
+                    time.strftime("%F %R %Z")
+                )
+            };
+            let content = m.content();
+            if !bot && !matches!(string(&content["msgtype"]), "m.text" | "m.emote") {
+                let count = c.context.max_images;
+                if chain.images < count
+                    && media::candidate(content, count)
+                    && let Ok((block, cost)) =
+                        media::download(&self.app.client, content, count).await
+                {
+                    chain.images += 1;
+                    chain.tokens += cost;
+                    blocks.push(block);
+                } else {
+                    label.push_str(&format!(
+                        "\n[attachment: {} ({} bytes)]",
+                        clanker_core::render::plain(string(&content["info"]["mimetype"])),
+                        content["info"]["size"].as_u64().unwrap_or_default()
+                    ));
+                }
+            }
+            chain.tokens += label.len().div_ceil(2);
+            if chain.tokens > t.chain {
+                return Ok(None);
+            }
+            blocks.insert(0, json!({"type":"text","text":label}));
+            let role = if bot { "assistant" } else { "user" };
+            if bot && chain.messages.is_empty() {
+                chain.messages.push(json!({"role":"user","content":[{"type":"text","text":"Earlier messages unavailable."}]}));
+            }
+            if let Some(last) = chain.messages.last_mut()
+                && last["role"] == role
+            {
+                last["content"].as_array_mut().unwrap().extend(blocks)
+            } else {
+                chain.messages.push(json!({"role":role,"content":blocks}));
+            }
+            if !bot && !chain.authors.iter().any(|a| a == m.sender()) {
+                chain.authors.push(m.sender().into());
+            }
+            chain.ids.push(m.id().into());
+        }
+        ensure!(
+            self.app
+                .allowed(&self.room, self.msg.sender(), self.dm)
+                .await?,
+            "access changed"
+        );
+        Ok(Some(chain))
+    }
+}
