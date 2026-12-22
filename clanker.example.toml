@@ -74,6 +74,7 @@ replay_ttl_seconds = 300                  # how long to keep exact API turns in 
 replay_max_mb = 64                        # memory cap for those turns
 
 [limits]
+# With caps off, Clanker still records usage and enforces concurrency, cooldowns, and tool budgets.
 enabled = true                            # false disables spend caps and percentage alerts, keeping usage records
 user_daily_usd = 5.00                     # per user per day (0 blocks)
 monthly_usd = 100.00                      # all users together per month (0 blocks)
