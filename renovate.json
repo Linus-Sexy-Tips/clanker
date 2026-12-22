@@ -22,7 +22,8 @@
 		{
 			"matchPackageNames": [
 				"matrix-sdk",
-				"matrix-sdk-crypto"
+				"matrix-sdk-crypto",
+				"matrix-sdk-sqlite"
 			],
 			"groupName": "Matrix SDK"
 		},

@@ -220,6 +220,7 @@ async fn rejected_preserved_thinking_rebuilds_only_on_initial_call() {
 struct PlatformProbe {
     overflow: bool,
     history_error: bool,
+    question_gone: bool,
     notices: Mutex<Vec<bool>>,
     builds: Mutex<Vec<bool>>,
     replies: Mutex<Vec<String>>,
@@ -233,6 +234,9 @@ impl crate::engine::Platform for PlatformProbe {
     }
     async fn history(&self, _: &Tier, replay: bool) -> Result<Option<Chain>> {
         self.builds.lock().unwrap().push(replay);
+        if self.question_gone {
+            anyhow::bail!(crate::QuestionGone);
+        }
         if self.history_error {
             anyhow::bail!("history unavailable");
         }
@@ -431,6 +435,21 @@ async fn cutoff_and_denied_tools_are_answers_after_overflow() {
             assert!(requests[1].contains("exact URL"));
         }
     }
+}
+#[tokio::test]
+async fn deleted_question_ends_turn_without_a_notice() {
+    let engine = crate::engine::Engine::new(
+        settings(),
+        crate::store::Store::open(":memory:").unwrap(),
+        client("unused".into(), "anthropic"),
+    );
+    let p = PlatformProbe {
+        question_gone: true,
+        ..Default::default()
+    };
+    engine.run(&p, turn()).await.unwrap();
+    assert_eq!(*p.builds.lock().unwrap(), [true]);
+    assert!(p.replies.lock().unwrap().is_empty());
 }
 #[tokio::test]
 async fn history_failure_never_blames_provider() {

@@ -121,6 +121,56 @@ async fn batch_excludes_later_users_but_keeps_previous_answers() {
     job.await.unwrap();
 }
 #[tokio::test]
+async fn deleted_thread_question_is_distinct_from_history_failure() {
+    let (base, requests) = http::serve(vec![(200, "[]".into()), (403, "{}".into())]).await;
+    let app = app(&base);
+    let msg = json!({"id":"12","channel_id":"10","author":{"id":"3"},"type":0,"content":"oops"});
+    let reply = Reply::new(app.clone(), msg, None, true, true);
+    let tier = app.engine.settings.tier(false, None);
+    let missing = reply.build(&tier, true).await.err().unwrap();
+    assert!(missing.is::<clanker_core::QuestionGone>());
+    let denied = reply.build(&tier, true).await.err().unwrap();
+    assert!(denied.is::<crate::rest::Error>());
+    requests.await.unwrap();
+}
+
+#[tokio::test]
+async fn preview_before_thread_followup_keeps_extended_replay() {
+    let question = json!({"id":"13","channel_id":"10","author":{"id":"3"},"type":0,"content":"https://example.org"});
+    let answer =
+        json!({"id":"12","channel_id":"10","author":{"id":"9"},"type":0,"content":"answer"});
+    let (base, requests) = http::serve(vec![(200, json!([question, answer]).to_string())]).await;
+    let app = app(&base);
+    let tier = app.engine.settings.tier(false, None);
+    let cache = &app.engine.settings.config.cache;
+    let prefix = clanker_core::replay::Chain {
+        ids: vec!["11".into()],
+        ..Default::default()
+    };
+    let created = prefix.created;
+    app.engine.replay.lock().unwrap().put(
+        cache,
+        prefix,
+        vec!["12".into()],
+        tier.fingerprint.clone(),
+    );
+    app.dispatch(
+        "MESSAGE_UPDATE",
+        &json!({"id":"13","author":{"id":"3"},"embeds":[{"type":"link"}]}),
+        &mut tokio::task::JoinSet::new(),
+    );
+    let reply = Reply::new(app.clone(), question, None, true, true);
+    let chain = reply.build(&tier, true).await.unwrap().unwrap();
+    assert_eq!(chain.anchor.as_deref(), Some("12"));
+    assert_eq!(chain.created, created);
+    requests.await.unwrap();
+    let mut replay = app.engine.replay.lock().unwrap();
+    replay.put(cache, chain, vec!["14".into()], tier.fingerprint.clone());
+    let hit = replay.get(cache, "14", &tier.fingerprint).unwrap();
+    assert_eq!(hit.ids, ["11", "12", "13", "14"]);
+}
+
+#[tokio::test]
 async fn long_reply_moves_to_question_thread_and_stops_ping() {
     let (base, job) = http::serve(vec![
         (200, r#"{"id":"11"}"#.into()),

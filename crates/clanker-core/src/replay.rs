@@ -23,14 +23,19 @@ pub struct Chain {
     pub images: usize,
     pub session: String,
     pub replayed: bool,
+    /// Lifetime origin. Carried over when a cached chain is extended.
     pub created: Instant,
+    /// When this turn's own content was read. Never carried over.
+    pub built: Instant,
     pub search_urls: Vec<String>,
     pub anchor: Option<String>,
 }
 impl Default for Chain {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
-            created: Instant::now(),
+            created: now,
+            built: now,
             messages: vec![],
             ids: vec![],
             authors: vec![],
@@ -41,6 +46,16 @@ impl Default for Chain {
             search_urls: vec![],
             anchor: None,
         }
+    }
+}
+impl Chain {
+    /// Extend a cached prefix while keeping this turn's invalidation cutoff.
+    pub fn resume(&mut self, prefix: &Self, anchor: &str) {
+        *self = Self {
+            built: self.built,
+            anchor: Some(anchor.to_owned()),
+            ..prefix.clone()
+        };
     }
 }
 struct Entry {
@@ -105,12 +120,12 @@ impl Replay {
         if c.replay_ttl_seconds == 0
             || answers.is_empty()
             || chain.created.elapsed() >= Duration::from_secs(c.replay_ttl_seconds as u64) * 4
-            || self.overflow.is_some_and(|t| t >= chain.created)
+            || self.overflow.is_some_and(|t| t >= chain.built)
             || chain
                 .ids
                 .iter()
                 .chain(&answers)
-                .any(|id| self.changed.get(id).is_some_and(|t| *t >= chain.created))
+                .any(|id| self.changed.get(id).is_some_and(|t| *t >= chain.built))
         {
             return;
         }

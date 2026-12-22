@@ -20,6 +20,7 @@ impl Trust {
 pub struct Message {
     pub raw: V,
     pub trust: Trust,
+    pub read_at: std::time::Instant,
 }
 impl Message {
     pub fn read(event: &TimelineEvent) -> anyhow::Result<Self> {
@@ -37,7 +38,11 @@ impl Message {
             }
             _ => Trust::Unknown,
         };
-        Ok(Self { raw, trust })
+        Ok(Self {
+            raw,
+            trust,
+            read_at: std::time::Instant::now(),
+        })
     }
     pub fn sender(&self) -> &str {
         string(&self.raw["sender"])

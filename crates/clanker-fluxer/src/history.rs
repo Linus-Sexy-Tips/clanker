@@ -205,7 +205,7 @@ impl Reply {
             let mut history = self.app.messages(ch, n + 1, false).await?;
             history.retain(regular);
             let Some(idx) = history.iter().position(|m| m["id"] == self.msg["id"]) else {
-                anyhow::bail!("payer unavailable")
+                anyhow::bail!(clanker_core::QuestionGone)
             };
             // Earlier payers can receive their answer after the next payer has posted.
             let later = history.split_off(idx + 1);
@@ -280,8 +280,7 @@ impl Reply {
                         && entry.ids.len() + items.len() <= limit
                         && entry.tokens < t.chain
                     {
-                        chain = (*entry).clone();
-                        chain.anchor = Some(key.to_owned());
+                        chain.resume(&entry, key);
                         break;
                     }
                 }

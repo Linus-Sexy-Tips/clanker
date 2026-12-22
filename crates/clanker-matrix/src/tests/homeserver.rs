@@ -171,71 +171,16 @@ async fn resume_init_republishes_keys_and_requires_server_confirmation() {
     drop(open(false).await.unwrap());
 }
 
-#[tokio::test]
-async fn sync_skips_new_joins_and_expired_requests_and_survives_failed_backfill()
--> anyhow::Result<()> {
-    use clanker_core::{engine::Engine, now, provider::Providers};
+async fn sync_app(base: String, dir: &std::path::Path) -> anyhow::Result<Arc<app::App>> {
+    use clanker_core::{engine::Engine, provider::Providers};
     use matrix_sdk::{
         Client, SessionMeta, SessionTokens, authentication::matrix::MatrixSession,
         ruma::api::MatrixVersion,
     };
-    use tokio::{
-        task::JoinSet,
-        time::{Duration, timeout},
-    };
-
     let (mut s, m) = settings();
-    let dir = tempfile::tempdir()?;
-    s.heartbeat = dir.path().join("heartbeat");
-    let db = State::open(&dir.path().join("state.db"), true)?;
+    s.heartbeat = dir.join("heartbeat");
+    let db = State::open(&dir.join("state.db"), true)?;
     db.bind(&m, "public")?;
-    db.advance("start", &[])?;
-    let old = now() - 40 * 86_400_000;
-    db.joined(ROOM, old - 1, None)?;
-
-    let (send, mut paths) = tokio::sync::mpsc::unbounded_channel();
-    let base = mock(Arc::new(move |_,path,_|{
-        let member = |user:&str| json!({"type":"m.room.member","sender":user,"event_id":format!("$m{user}"),"origin_server_ts":now(),"state_key":user,"content":{"membership":"join"}});
-        let members = [member(BOT),member(OWNER),member("@third:example.org")];
-        let mut text = message("!clanker help").raw;
-        text["origin_server_ts"] = json!(now());
-        if path.contains("/v3/sync") {
-            let mut events = vec![];
-            let next = if path.contains("since=start") { "joined" }
-            else if path.contains("since=joined") { "failed" }
-            else if path.contains("since=failed") {
-                text["content"]["body"] = json!("a thread reply");
-                text["content"]["m.relates_to"] = json!({"rel_type":"m.thread","event_id":"$root","m.in_reply_to":{"event_id":"$missing"}});
-                events.push(text);
-                "done"
-            } else {
-                send.send(path.to_owned()).unwrap();
-                return (0,V::Null)
-            };
-            return (200,json!({"next_batch":next,"rooms":{"join":{(ROOM):{
-                "state":{"events":members},"timeline":{"limited":true,"prev_batch":next,"events":events}
-            }}}}))
-        }
-        if path.contains("/messages?") {
-            send.send(path.to_owned()).unwrap();
-            if path.contains("from=failed") {return (403,json!({"errcode":"M_FORBIDDEN","error":"no history"}))}
-            text["event_id"] = json!("$expired");
-            text["origin_server_ts"] = json!(old);
-            let mut fresh = text.clone();
-            fresh["event_id"] = json!("$recent");
-            fresh["origin_server_ts"] = json!(now());
-            return (200,json!({"start":"done","end":"failed","chunk":[fresh,text]}))
-        }
-        if path.contains("/event/") {
-            send.send(path.to_owned()).unwrap();
-            return (0,V::Null)
-        }
-        if path.contains("/members") {return (200,json!({"chunk":members}))}
-        if path.contains("/keys/upload") {return (200,json!({"one_time_key_counts":{"signed_curve25519":50}}))}
-        if path.contains("/keys/query") {return (200,json!({"device_keys":{}}))}
-        if path.contains("/state/") {return (404,json!({"errcode":"M_NOT_FOUND","error":"none"}))}
-        (200,json!({"event_id":"$sent"}))
-    })).await;
     let client = Client::builder()
         .homeserver_url(base)
         .server_versions([MatrixVersion::V1_13])
@@ -261,6 +206,82 @@ async fn sync_skips_new_joins_and_expired_requests_and_survives_failed_backfill(
         client,
         sends: Default::default(),
     });
+    Ok(app)
+}
+
+#[tokio::test]
+async fn sync_skips_new_joins_and_expired_requests_and_survives_failed_backfill()
+-> anyhow::Result<()> {
+    check_sync_progress(false).await
+}
+
+#[tokio::test]
+async fn listed_group_marked_direct_does_not_wait_for_parent() -> anyhow::Result<()> {
+    check_sync_progress(true).await
+}
+
+async fn check_sync_progress(direct: bool) -> anyhow::Result<()> {
+    use clanker_core::now;
+    use tokio::{
+        task::JoinSet,
+        time::{Duration, timeout},
+    };
+
+    let old = now() - 40 * 86_400_000;
+    let (send, mut paths) = tokio::sync::mpsc::unbounded_channel();
+    let base = mock(Arc::new(move |_,path,_|{
+        let member = |user:&str| json!({"type":"m.room.member","sender":user,"event_id":format!("$m{user}"),"origin_server_ts":now(),"state_key":user,"content":{"membership":"join"}});
+        let members = [member(BOT),member(OWNER),member("@third:example.org")];
+        let mut text = message("!clanker help").raw;
+        text["origin_server_ts"] = json!(now());
+        if path.contains("/v3/sync") {
+            let mut events = vec![];
+            let next = if path.contains("since=start") { "joined" }
+            else if path.contains("since=joined") { "failed" }
+            else if path.contains("since=failed") {
+                text["content"]["body"] = json!("a thread reply");
+                text["content"]["m.relates_to"] = json!({"rel_type":"m.thread","event_id":"$root","m.in_reply_to":{"event_id":"$missing"}});
+                events.push(text);
+                "done"
+            } else {
+                send.send(path.to_owned()).unwrap();
+                return (0,V::Null)
+            };
+            let mut response = json!({"next_batch":next,"rooms":{"join":{(ROOM):{
+                "state":{"events":members},"timeline":{"limited":true,"prev_batch":next,"events":events}
+            }}}});
+            if direct && next == "joined" {
+                response["account_data"] = json!({"events":[{"type":"m.direct","content":{(OWNER):[ROOM]}}]});
+            }
+            return (200,response)
+        }
+        if path.contains("/messages?") {
+            send.send(path.to_owned()).unwrap();
+            if path.contains("from=failed") {return (403,json!({"errcode":"M_FORBIDDEN","error":"no history"}))}
+            text["event_id"] = json!("$expired");
+            text["origin_server_ts"] = json!(old);
+            let mut fresh = text.clone();
+            fresh["event_id"] = json!("$recent");
+            fresh["origin_server_ts"] = json!(now());
+            return (200,json!({"start":"done","end":"failed","chunk":[fresh,text]}))
+        }
+        if path.contains("/event/") {
+            send.send(path.to_owned()).unwrap();
+            return (0,V::Null)
+        }
+        if path.contains("/members") {return (200,json!({"chunk":members}))}
+        if path.contains("/keys/upload") {return (200,json!({"one_time_key_counts":{"signed_curve25519":50}}))}
+        if path.contains("/keys/query") {return (200,json!({"device_keys":{}}))}
+        if path.contains("/state/") {return (404,json!({"errcode":"M_NOT_FOUND","error":"none"}))}
+        (200,json!({"event_id":"$sent"}))
+    })).await;
+    let dir = tempfile::tempdir()?;
+    let app = sync_app(base, dir.path()).await?;
+    {
+        let db = app.db.lock().unwrap();
+        db.advance("start", &[])?;
+        db.joined(ROOM, old - 1, None)?;
+    }
     let mut tasks = JoinSet::new();
     // The next sync must start before the missing parent times out.
     timeout(Duration::from_secs(4), async {
@@ -284,9 +305,72 @@ async fn sync_skips_new_joins_and_expired_requests_and_survives_failed_backfill(
         }
     })
     .await?;
+    let room = app
+        .client
+        .get_room(&matrix_sdk::ruma::RoomId::parse(ROOM)?)
+        .unwrap();
+    assert_eq!(room.is_direct().await?, direct);
     let db = app.db.lock().unwrap();
     assert_eq!(db.token()?.as_deref(), Some("done"));
     assert!(!db.claim("$recent", now(), 0, false)?);
     assert!(db.claim("$expired", now(), 0, false)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_edits_and_redactions_prevent_replay() -> anyhow::Result<()> {
+    use crate::{event::Message, reply::Reply};
+    use clanker_core::{engine::Platform, now};
+    use matrix_sdk::ruma::RoomId;
+
+    let base = mock(Arc::new(|_, path, _| {
+        let members = [BOT, OWNER].map(|user| json!({"type":"m.room.member","sender":user,
+            "event_id":format!("$m{user}"),"origin_server_ts":now(),"state_key":user,"content":{"membership":"join"}}));
+        if path.contains("/v3/sync") {
+            let question = |id:&str| json!({"type":"m.room.message","event_id":id,"sender":OWNER,
+                "origin_server_ts":now(),"content":{"msgtype":"m.text","body":"!clanker original"}});
+            let edit = json!({"type":"m.room.message","event_id":"$edit","sender":OWNER,"origin_server_ts":now(),
+                "content":{"msgtype":"m.text","body":"* edited","m.new_content":{"msgtype":"m.text","body":"edited"},
+                    "m.relates_to":{"rel_type":"m.replace","event_id":"$one"}}});
+            let redact = json!({"type":"m.room.redaction","event_id":"$redact","sender":OWNER,
+                "origin_server_ts":now(),"redacts":"$two","content":{"redacts":"$two"}});
+            return (200,json!({"next_batch":"a","rooms":{"join":{(ROOM):{"state":{"events":members},
+                "timeline":{"events":[question("$one"),question("$two"),question("$three"),edit,redact]}
+            }}}}));
+        }
+        if path.contains("/members") { return (200,json!({"chunk":members})); }
+        if path.contains("/keys/upload") { return (200,json!({"one_time_key_counts":{"signed_curve25519":50}})); }
+        if path.contains("/keys/query") { return (200,json!({"device_keys":{}})); }
+        (404,json!({"errcode":"M_NOT_FOUND","error":"none"}))
+    })).await;
+    let dir = tempfile::tempdir()?;
+    let app = sync_app(base, dir.path()).await?;
+    let sync = app.client.sync_once(Default::default()).await?;
+    let room = app.client.get_room(&RoomId::parse(ROOM)?).unwrap();
+    let mut queued = vec![];
+    let engine = &app.engine;
+    for event in &sync.rooms.joined[room.room_id()].timeline.events {
+        let msg = Message::read(event)?;
+        if let Some(id) = msg.invalidation(BOT) {
+            engine.replay.lock().unwrap().invalidate(id);
+        } else {
+            queued.push(Reply::new(app.clone(), room.clone(), msg, false, 0));
+        }
+    }
+    assert_eq!(queued.len(), 3);
+    let cache = &engine.settings.config.cache;
+    for reply in queued {
+        let mut tier = engine.settings.tier(false, None);
+        reply.customize(&mut tier);
+        let chain = reply.build(&tier, true).await?.unwrap();
+        let key = format!("{}-answer", reply.msg.id());
+        let mut replay = engine.replay.lock().unwrap();
+        replay.put(cache, chain, vec![key.clone()], tier.fingerprint.clone());
+        assert_eq!(
+            replay.get(cache, &key, &tier.fingerprint).is_some(),
+            reply.msg.id() == "$three",
+            "{key}"
+        );
+    }
     Ok(())
 }

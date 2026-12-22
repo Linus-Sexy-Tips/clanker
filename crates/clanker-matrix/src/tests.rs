@@ -34,6 +34,7 @@ fn message(body: &str) -> Message {
     Message {
         raw: json!({"type":"m.room.message","event_id":"$id","sender":OWNER,"content":{"msgtype":"m.text","body":body}}),
         trust: Trust::Unknown,
+        read_at: std::time::Instant::now(),
     }
 }
 #[test]

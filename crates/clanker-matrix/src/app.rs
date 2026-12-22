@@ -225,6 +225,8 @@ impl App {
         boundary: i64,
     ) -> Result<Option<Job>> {
         let sender = msg.sender().to_owned();
+        // Edits can arrive while we wait for the decryption key.
+        let read_at = msg.read_at;
         for delay in [0, 1, 3, 6] {
             sleep(Duration::from_secs(delay)).await;
             msg = fetch(room, msg.id()).await?;
@@ -241,6 +243,7 @@ impl App {
                 .invalidate(key);
             return Ok(None);
         }
+        msg.read_at = read_at;
         self.prepare(room, msg, boundary).await
     }
     pub(crate) async fn prepare(
@@ -577,7 +580,8 @@ impl App {
                             )
                             .is_none()
                         && !self.known_thread(id.as_str(), &msg)?
-                        && !room.is_direct().await?;
+                        && (self.config.rooms.contains_key(id.as_str())
+                            || !room.is_direct().await?);
                     if encrypted || strict || parent_lookup {
                         let Ok(Some(dm)) = self.access(room, msg.sender()).await else {
                             continue;

@@ -83,8 +83,12 @@ impl Reply {
     pub async fn build(&self, t: &Tier, replay: bool) -> Result<Option<Chain>> {
         let engine = &self.app.engine;
         let c = &engine.settings.config;
-        // Count invalidations that arrive while history is being fetched.
-        let mut chain = Chain::default();
+        // The question's text comes from its sync event, so count invalidations
+        // from when that event was read.
+        let mut chain = Chain {
+            built: self.msg.read_at,
+            ..Default::default()
+        };
         let limit = c.context.max_messages;
         let history = self.parents(limit).await?;
         if history.len() > limit {
@@ -124,8 +128,7 @@ impl Reply {
                         }
                     }
                     if allowed {
-                        chain = (*hit).clone();
-                        chain.anchor = Some(m.id().into());
+                        chain.resume(&hit, m.id());
                         break;
                     }
                 }

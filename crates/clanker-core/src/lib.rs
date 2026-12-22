@@ -87,6 +87,14 @@ pub fn configuration(error: anyhow::Error) -> anyhow::Error {
         Permanent(error.to_string()).into()
     }
 }
+/// The question was deleted before its turn started.
+#[derive(Debug)]
+pub struct QuestionGone;
+impl std::fmt::Display for QuestionGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("question deleted")
+    }
+}
 /// Only explicitly labelled context may be logged. SDK, HTTP and I/O errors
 /// can contain server responses, credentials or paths.
 #[derive(Debug)]

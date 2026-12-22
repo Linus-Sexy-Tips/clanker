@@ -471,6 +471,7 @@ impl Engine {
             let _ = p.dm(&c.owner_id, &alert).await;
         }
         match result {
+            Err(error) if error.is::<crate::QuestionGone>() => return Ok(()),
             Err(error) => {
                 tracing::warn!(kind = "history", "platform history unavailable");
                 let _ = p.finish("Sorry, something went wrong while I was answering. Please try again in a few minutes.", true).await;
