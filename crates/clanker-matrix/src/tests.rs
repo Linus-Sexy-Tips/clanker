@@ -33,7 +33,7 @@ fn settings() -> (clanker_core::config::Settings, config::Matrix) {
 fn message(body: &str) -> Message {
     Message {
         raw: json!({"type":"m.room.message","event_id":"$id","sender":OWNER,"content":{"msgtype":"m.text","body":body}}),
-        trust: Trust::Unknown,
+        trust: Trust::Plain,
         read_at: std::time::Instant::now(),
     }
 }
@@ -265,7 +265,7 @@ fn markdown_escapes_raw_html_and_filters_links() {
 fn streamed_edit_and_encrypted_split() {
     let rel = render::relation("$payer", Some("$root"));
     let text = "💬<&\"".repeat(14000);
-    let parts = render::parts(&text, false, &rel, Some("$draft"));
+    let parts = render::parts(&text, false, &rel, Some("$draft")).unwrap();
     assert!(parts.len() > 1);
     assert_eq!(parts[0]["m.relates_to"]["rel_type"], "m.replace");
     assert_eq!(parts[0]["m.new_content"]["m.mentions"], json!({}));
@@ -367,7 +367,11 @@ async fn classic_sync_suppresses_history_and_updates_empty_heartbeat() -> anyhow
             let len = io.read(&mut buf).await.unwrap();
             let request = String::from_utf8_lossy(&buf[..len]);
             let line = request.lines().next().unwrap_or_default();
-            let body = if line.contains("/v3/sync?") {
+            let mut status = "200 OK";
+            let body = if line.contains("/state/m.room.encryption") {
+                status="404 Not Found";
+                json!({"errcode":"M_NOT_FOUND","error":"unencrypted"})
+            }else if line.contains("/v3/sync?") {
                 n += 1;
                 if n == 1 {
                     let member = |user: &str, id: &str| json!({
@@ -411,7 +415,7 @@ async fn classic_sync_suppresses_history_and_updates_empty_heartbeat() -> anyhow
                 json!({})
             }.to_string();
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = io.write_all(response.as_bytes()).await;
@@ -459,6 +463,7 @@ async fn classic_sync_suppresses_history_and_updates_empty_heartbeat() -> anyhow
         .get_room(&matrix_sdk::ruma::RoomId::parse(ROOM)?)
         .unwrap();
     let mut cmd = message("!clanker help");
+    cmd.trust = Trust::Plain;
     cmd.raw["event_id"] = json!("$new");
     cmd.raw["origin_server_ts"] = json!(now());
     let job = app.prepare(&room, cmd.clone(), 0).await?.unwrap();
@@ -551,13 +556,20 @@ fn edit_author_and_plain_body_and_echo() {
     edit.raw["content"]["m.relates_to"] = json!({"rel_type":"m.replace","event_id":"$id"});
     edit.raw["content"]["m.new_content"] = json!({"body":"Vec<String>"});
     assert_eq!(
-        crate::history::replacement(&original, &edit, false, false),
+        crate::history::replacement(&original, &edit, false, false, 0),
         Some("Vec<String>")
     );
+    edit.raw["origin_server_ts"] = json!(101);
+    assert!(crate::history::replacement(&original, &edit, false, false, 100).is_none());
+    assert_eq!(
+        crate::history::replacement(&original, &edit, false, false, 101),
+        Some("Vec<String>")
+    );
+    edit.raw["origin_server_ts"] = json!(0);
     assert_eq!(edit.invalidation(BOT), Some("$id"));
     edit.raw["sender"] = json!(BOT);
     assert!(edit.invalidation(BOT).is_none());
-    assert!(crate::history::replacement(&original, &edit, false, false).is_none());
+    assert!(crate::history::replacement(&original, &edit, false, false, 0).is_none());
 }
 #[test]
 fn thread_window_keeps_payer_and_excludes_future_posts() {
@@ -616,7 +628,7 @@ fn claims_prune_only_expired_rows() {
 fn matrix_config_errors_name_the_field() {
     for (from, to, key) in [
         ("3000", "0", "matrix.edit_interval_ms"),
-        ("stream =", "typo =", "matrix.typo"),
+        ("stream =", "typo =", "matrix: unknown field"),
         (OWNER, "no", "matrix.owner"),
     ] {
         let err = config::parse(&EXAMPLE.replace(from, to), Path::new("."))
@@ -678,4 +690,68 @@ async fn whoami_retries_outage_but_rejects_wrong_identity() {
             .is::<clanker_core::Permanent>()
     );
     assert_eq!(job.await.unwrap().len(), 3);
+}
+
+#[test]
+fn sender_integrity_and_encryption_are_mandatory() {
+    use matrix_sdk::deserialized_responses::{VerificationLevel, VerificationState};
+    for level in [
+        VerificationLevel::MismatchedSender,
+        VerificationLevel::VerificationViolation,
+    ] {
+        let trust = Trust::from_device(true, true, &VerificationState::Unverified(level));
+        assert_eq!(trust, Trust::Rejected);
+        let mut original = message("original");
+        original.trust = Trust::Verified;
+        let mut edit = message("changed");
+        edit.trust = trust;
+        edit.raw["content"]["m.relates_to"] = json!({"rel_type":"m.replace","event_id":"$id"});
+        edit.raw["content"]["m.new_content"] = json!({"body":"changed"});
+        for strict in [true, false] {
+            assert!(!trust.permits(false, strict, true));
+            assert!(crate::history::replacement(&original, &edit, strict, true, 0).is_none());
+        }
+    }
+    assert_eq!(
+        Trust::from_device(false, true, &VerificationState::Verified),
+        Trust::Rejected
+    );
+    assert_eq!(
+        Trust::from_device(true, false, &VerificationState::Verified),
+        Trust::Rejected
+    );
+    assert!(Trust::Unknown.permits(false, false, true));
+    assert!(!Trust::Verified.permits(true, false, false));
+    assert!(Trust::Verified.permits(true, false, true));
+    assert!(!Trust::Plain.permits(false, false, true));
+}
+#[test]
+fn leave_invalidates_generation_and_old_threads_are_pruned() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let db = State::open(&path, true).unwrap();
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    db.joined(ROOM, 5, None).unwrap();
+    let first = db.generation(ROOM).unwrap().unwrap();
+    assert!(db.bind_peer(ROOM, OWNER).unwrap());
+    assert!(!db.bind_peer(ROOM, "@third:host").unwrap());
+    db.left(ROOM).unwrap();
+    db.joined(ROOM, 5, None).unwrap();
+    assert_ne!(db.generation(ROOM).unwrap(), Some(first));
+    assert!(
+        !db.claim("$future", clanker_core::now() + 400_000, 0, false)
+            .unwrap()
+    );
+    db.remember(ROOM, "$stale").unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE threads SET active=0", [])
+        .unwrap();
+    db.prune().unwrap();
+    assert!(!db.known(ROOM, "$stale").unwrap());
+}
+#[test]
+fn unsplittable_relation_returns_error() {
+    assert!(render::parts("abc", false, &json!({"data":"x".repeat(65536)}), None).is_err());
 }

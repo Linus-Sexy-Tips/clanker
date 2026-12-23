@@ -52,9 +52,10 @@ fn start() -> Result<(Arc<App>, watch::Receiver<V>)> {
     let rest = rest::Rest::new(&s.config.api_url, token.into())?;
     let providers = Providers::load(&s.config).map_err(clanker_core::configuration)?;
     let dir = Path::new(&s.config.data_dir);
-    std::fs::create_dir_all(dir).context(Startup("cannot create data directory".into()))?;
+    clanker_core::private_dir(dir).context(Startup("cannot create data directory".into()))?;
     let store = Store::open(dir.join("clanker.db"))
         .context(Startup("cannot open ledger in data directory".into()))?;
+    store.check_owner(&s.config)?;
     let presence = gateway::presence(
         &s.config.presence.status,
         &store
@@ -64,8 +65,12 @@ fn start() -> Result<(Arc<App>, watch::Receiver<V>)> {
     clanker_core::logging(&s.config.log.level);
     Ok(App::new(Engine::new(s, store, providers), rest, presence))
 }
+fn main() -> ExitCode {
+    clanker_core::private_umask();
+    runtime()
+}
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn runtime() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--healthcheck") {
         return match clanker_core::healthcheck() {
             Ok(()) => ExitCode::SUCCESS,

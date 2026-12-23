@@ -2,7 +2,7 @@
 
 use crate::{
     App,
-    app::{Channel, strip},
+    app::{strip, valid_thread},
     gateway::presence,
     rest::Error,
 };
@@ -31,6 +31,10 @@ pub struct Reply {
     pub starter: Option<V>,
     pub thread: bool,
     pub batch: bool,
+    /// The thread's parent channel.
+    pub parent: String,
+    /// When the gateway delivered `msg`.
+    pub read_at: std::time::Instant,
     output: Mutex<Output>,
 }
 struct Output {
@@ -53,6 +57,8 @@ impl Reply {
             starter,
             thread,
             batch,
+            parent: String::new(),
+            read_at: std::time::Instant::now(),
             output: Mutex::new(Output {
                 channel,
                 thread,
@@ -62,6 +68,57 @@ impl Reply {
                 deleted: Default::default(),
             }),
         }
+    }
+    async fn authorized(
+        &self,
+        ch: &str,
+        thread: bool,
+        benefits: bool,
+    ) -> Result<Option<Vec<String>>> {
+        let guild = self.msg["guild_id"].as_str();
+        let user = string(&self.msg["author"]["id"]);
+        if let Some(g) = guild {
+            let Some(group) = self.app.engine.settings.config.guilds.get(g) else {
+                return Ok(None);
+            };
+            let mut parent = String::new();
+            if thread {
+                let v = self.app.rest.get(&format!("/channels/{ch}")).await?;
+                let expected = if self.thread {
+                    self.parent.as_str()
+                } else {
+                    string(&self.msg["channel_id"])
+                };
+                if v["id"] != ch
+                    || !valid_thread(&v, g, (!expected.is_empty()).then_some(expected))
+                    || self.batch
+                        && v["owner_id"].is_string()
+                        && v["owner_id"] != self.app.bot
+                        && !self
+                            .starter
+                            .as_ref()
+                            .is_some_and(|m| m["author"]["id"] == self.app.bot)
+                {
+                    return Ok(None);
+                }
+                parent = string(&v["parent_id"]).to_owned();
+            }
+            if !group.channels.is_empty()
+                && !group.channels.iter().any(|id| id == ch || id == &parent)
+            {
+                return Ok(None);
+            }
+        }
+        self.app.access(user, guild, benefits).await
+    }
+    async fn delivery(&self, out: &Output) -> Result<()> {
+        anyhow::ensure!(
+            self.authorized(&out.channel, out.thread, false)
+                .await?
+                .is_some(),
+            "access changed"
+        );
+        Ok(())
     }
     async fn move_thread(&self, out: &mut Output) {
         out.moving = false;
@@ -85,6 +142,9 @@ impl Reply {
         else {
             return;
         };
+        if !valid_thread(&v, string(&self.msg["guild_id"]), Some(ch)) || v["id"] != key {
+            return;
+        }
         let Some(thread) = v["id"].as_str().filter(|k| id(k)) else {
             return;
         };
@@ -99,21 +159,7 @@ impl Reply {
                 )
                 .await;
         }
-        self.app
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .channels
-            .insert(
-                thread.into(),
-                Channel {
-                    owner: self.app.bot.clone(),
-                    parent: ch.clone(),
-                    guild: string(&self.msg["guild_id"]).into(),
-                    name: name.into(),
-                    kind: 11,
-                },
-            );
+        self.app.remember(&v, string(&self.msg["guild_id"]));
         out.ids.clear();
         out.parts.clear();
         out.channel = thread.into();
@@ -129,6 +175,7 @@ impl Reply {
         let mut out = self.output.lock().await;
         let limit = self.app.engine.settings.config.replies.thread_after_chars;
         if out.moving && !notice && units(clanker_core::render::answer_text(text).trim()) > limit {
+            self.delivery(&out).await?;
             self.move_thread(&mut out).await
         }
         let mut text = if out.moving && !finalized {
@@ -171,6 +218,7 @@ impl Reply {
                     !out.thread && i == 0 && guild.is_some(),
                 )
             };
+            self.delivery(&out).await?;
             let mut result = send(part).await;
             if edit.is_some()
                 && let Err(e) = &result
@@ -178,12 +226,14 @@ impl Reply {
                     .is_some_and(|e| e.0 == 0 || e.0 >= 500)
             {
                 tokio::time::sleep(Duration::from_millis(500)).await;
+                self.delivery(&out).await?;
                 result = send(part).await;
             }
             if let Err(e) = &result
                 && e.downcast_ref::<Error>()
                     .is_some_and(|e| e.1 == "CONTENT_BLOCKED")
             {
+                self.delivery(&out).await?;
                 result = send("_(Part of this reply was blocked by the server's content filter.)_")
                     .await;
             }
@@ -250,21 +300,7 @@ impl Reply {
 #[async_trait]
 impl Platform for Reply {
     async fn authorize(&self, turn: &clanker_core::engine::Turn) -> Result<Option<Vec<String>>> {
-        let roles = if let Some(g) = &turn.guild {
-            self.app.member(g, &turn.user).await
-        } else {
-            turn.roles.clone()
-        };
-        let c = &self.app.engine.settings.config;
-        let allowed = self
-            .app
-            .engine
-            .store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .policy(c)?
-            .allowed(c, &turn.user, turn.guild.as_deref(), &roles);
-        Ok(allowed.then_some(roles))
+        self.authorized(&turn.channel, self.thread, true).await
     }
     async fn history(&self, tier: &Tier, replay: bool) -> Result<Option<Chain>> {
         self.build(tier, replay).await
@@ -287,7 +323,7 @@ impl Platform for Reply {
                 }
                 _ = tick.tick() => {
                     let output = self.output.lock().await;
-                    if output.ids.is_empty() {
+                    if output.ids.is_empty() && self.delivery(&output).await.is_ok() {
                         let path = format!("/channels/{}/typing", output.channel);
                         let _ = self.app.rest.call(Method::POST, &path, V::Null).await;
                     }
@@ -298,14 +334,19 @@ impl Platform for Reply {
     async fn finish(&self, text: &str, notice: bool) -> Result<Vec<String>> {
         let ids = self.render(text, "", true, notice).await?;
         if self.batch && !notice {
-            self.app
+            let mut st = self
+                .app
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let refs = st
                 .inserted
                 .entry(string(&self.msg["channel_id"]).into())
-                .or_default()
-                .push((string(&self.msg["id"]).into(), ids.clone()));
+                .or_default();
+            if refs.len() >= 64 {
+                refs.remove(0);
+            }
+            refs.push((string(&self.msg["id"]).into(), ids.clone()));
         }
         Ok(ids)
     }
@@ -322,7 +363,7 @@ impl Platform for Reply {
     async fn dm(&self, user: &str, text: &str) -> Result<()> {
         self.app.rest.dm(&self.app.engine, user, text).await
     }
-    fn presence(&self, text: String) {
+    async fn presence(&self, text: String) {
         self.app.presence.send_replace(presence(
             &self.app.engine.settings.config.presence.status,
             &text,

@@ -85,34 +85,33 @@ pub struct Web {
     pub search: usize,
     pub fetch: usize,
 }
-impl Web {
-    pub fn new(messages: &[V], saved: &[String], search: usize, fetch: usize) -> Self {
-        static URL: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<>\[\]"'\x60]+"#).unwrap());
-        let mut known: HashSet<_> = saved.iter().cloned().collect();
-        // Only human text and validated search result URLs grant fetch permission.
-        for m in messages.iter().filter(|m| m["role"] == "user") {
-            for b in array(&m["content"]).iter().filter(|b| b["type"] == "text") {
-                for item in URL.find_iter(string(&b["text"])) {
-                    let mut raw = item.as_str();
-                    let mut extra = raw
-                        .matches(')')
-                        .count()
-                        .saturating_sub(raw.matches('(').count());
-                    loop {
-                        raw = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
-                        if extra == 0 || !raw.ends_with(')') {
-                            break;
-                        }
-                        raw = &raw[..raw.len() - 1];
-                        extra -= 1;
-                    }
-                    if let Some(u) = valid(raw, &[], &[]) {
-                        known.insert(canonical(&u));
-                    }
-                }
+pub fn user_urls(text: &str) -> Vec<String> {
+    static URL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)https?://[^\s<>\[\]"'\x60]+"#).unwrap());
+    let mut urls = vec![];
+    for item in URL.find_iter(text) {
+        let mut raw = item.as_str();
+        let mut extra = raw
+            .matches(')')
+            .count()
+            .saturating_sub(raw.matches('(').count());
+        loop {
+            raw = raw.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            if extra == 0 || !raw.ends_with(')') {
+                break;
             }
+            raw = &raw[..raw.len() - 1];
+            extra -= 1;
         }
+        if let Some(u) = valid(raw, &[], &[]) {
+            urls.push(canonical(&u));
+        }
+    }
+    urls
+}
+impl Web {
+    pub fn new(users: &[String], saved: &[String], search: usize, fetch: usize) -> Self {
+        let known = users.iter().chain(saved).cloned().collect();
         Self {
             search_urls: saved.to_vec(),
             sources: Sources::default(),
@@ -254,7 +253,10 @@ pub async fn post(
         );
         return Err(r.status().as_u16());
     }
-    let v = r.json::<V>().await.map_err(|_| 0u16)?;
+    let bytes = crate::bounded_body(r, 4 * 1024 * 1024)
+        .await
+        .map_err(|_| 0u16)?;
+    let v: V = serde_json::from_slice(&bytes).map_err(|_| 0u16)?;
     if !v["results"].is_array() || !v["error"].is_null() {
         return Err(0);
     }

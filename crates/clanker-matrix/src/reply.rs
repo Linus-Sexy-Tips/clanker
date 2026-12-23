@@ -32,6 +32,8 @@ pub struct Reply {
     pub msg: Message,
     pub dm: bool,
     pub boundary: i64,
+    pub privileged: bool,
+    pub(crate) generation: Option<i64>,
     draft: Mutex<Option<String>>,
 }
 pub fn edit_timer(ms: u64) -> tokio::time::Interval {
@@ -46,7 +48,16 @@ pub fn auto_thread(dm: bool, notice: bool, threshold: usize, text: &str) -> bool
 }
 impl Reply {
     pub fn new(app: Arc<App>, room: Room, msg: Message, dm: bool, boundary: i64) -> Self {
+        let generation = app
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation(room.room_id().as_str())
+            .ok()
+            .flatten();
         Self {
+            generation,
+            privileged: false,
             app,
             room,
             msg,
@@ -54,6 +65,28 @@ impl Reply {
             boundary,
             draft: Mutex::new(None),
         }
+    }
+    pub fn current(&self) -> Result<bool> {
+        Ok(self.generation.is_some()
+            && self.generation
+                == self
+                    .app
+                    .db
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .generation(self.room.room_id().as_str())?)
+    }
+    async fn can_send(&self) -> Result<bool> {
+        let encrypted = crate::app::encrypted(&self.room).await?;
+        Ok(self.msg.trust.permits(
+            self.privileged,
+            self.app.config.e2ee.strict_verification,
+            encrypted,
+        ) && self
+            .app
+            .allowed(&self.room, self.msg.sender(), self.dm)
+            .await?
+            && self.current()?)
     }
     fn thread(&self, text: &str, notice: bool) -> Option<&str> {
         let threshold = self.app.engine.settings.config.replies.thread_after_chars;
@@ -86,7 +119,7 @@ impl Reply {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let rel = render::relation(self.msg.id(), thread);
-        let parts = render::parts(text, notice, &rel, draft.as_deref());
+        let parts = render::parts(text, notice, &rel, draft.as_deref())?;
         if partial && parts.len() != 1 {
             return Ok(vec![]);
         }
@@ -94,12 +127,7 @@ impl Reply {
         let lock = self.app.lock(&self.room);
         let _guard = lock.lock().await;
         for (i, msg) in parts.into_iter().enumerate() {
-            ensure!(
-                self.app
-                    .allowed(&self.room, self.msg.sender(), self.dm)
-                    .await?,
-                "access changed"
-            );
+            ensure!(self.can_send().await?, "access changed");
             let sent = self
                 .room
                 .send_raw("m.room.message", msg)
@@ -146,11 +174,7 @@ impl App {
 #[async_trait::async_trait]
 impl Platform for Reply {
     async fn authorize(&self, turn: &Turn) -> Result<Option<Vec<String>>> {
-        Ok(self
-            .app
-            .allowed(&self.room, &turn.user, self.dm)
-            .await?
-            .then(Vec::new))
+        Ok((turn.user == self.msg.sender() && self.can_send().await?).then(Vec::new))
     }
     fn customize(&self, t: &mut Tier) {
         let id = self.room.room_id().as_str();
@@ -211,6 +235,9 @@ impl Platform for Reply {
     async fn react(&self, emoji: &str) {
         let lock = self.app.lock(&self.room);
         let _guard = lock.lock().await;
+        if !self.can_send().await.unwrap_or(false) {
+            return;
+        }
         let reaction = json!({"m.relates_to":{
             "rel_type":"m.annotation","event_id":self.msg.id(),"key":emoji
         }});
@@ -225,20 +252,17 @@ impl Platform for Reply {
             .context("no direct room")?;
         let lock = self.app.lock(&room);
         let _guard = lock.lock().await;
-        ensure!(
-            room.encryption_state().is_encrypted() && self.app.direct(&room, user).await?,
-            "no private room"
-        );
-        for msg in render::parts(text, true, &V::Null, None) {
+        for msg in render::parts(text, true, &V::Null, None)? {
+            ensure!(
+                crate::app::encrypted(&room).await? && self.app.allowed(&room, user, true).await?,
+                "no private room"
+            );
             room.send_raw("m.room.message", msg).await?;
         }
         Ok(())
     }
-    fn presence(&self, text: String) {
-        let app = self.app.clone();
-        tokio::spawn(async move {
-            app.presence(text).await;
-        });
+    async fn presence(&self, text: String) {
+        self.app.presence(text).await;
     }
     fn state(&self) -> String {
         "Matrix connected".into()

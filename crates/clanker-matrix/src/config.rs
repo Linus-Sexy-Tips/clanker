@@ -98,7 +98,14 @@ pub fn parse(text: &str, dir: &Path) -> Result<(Settings, Matrix)> {
         table.remove("matrix").context("matrix: missing settings")?,
         "matrix.",
     )?;
-    for k in ["owner_id", "access", "guilds", "gateway_url", "api_url"] {
+    for k in [
+        "owner_id",
+        "access",
+        "guilds",
+        "gateway_url",
+        "api_url",
+        "allow_private_media",
+    ] {
         ensure!(!table.contains_key(k), "{k}: Fluxer-only key");
     }
     let mut c: Config = decode(table.into(), "")?;
@@ -153,14 +160,14 @@ pub fn parse(text: &str, dir: &Path) -> Result<(Settings, Matrix)> {
     for (id, r) in &m.rooms {
         ensure!(
             r.prompt.as_ref().is_none_or(|x| x.len() <= 2000),
-            "matrix.rooms.{id}.prompt: at most 2000 bytes"
+            "matrix.rooms.prompt: at most 2000 bytes"
         );
         ensure!(
             r.model.as_ref().is_none_or(|x| !x.trim().is_empty()
                 && ((c.model.provider != "anthropic"
                     && (!c.pro.enabled || c.pro.provider.as_deref() != Some("anthropic")))
                     || clanker_core::spend::prices(&c.prices, x).is_some())),
-            "matrix.rooms.{id}.model: empty or missing prices"
+            "matrix.rooms.model: empty or missing prices"
         );
         c.guilds.insert(
             id.clone(),

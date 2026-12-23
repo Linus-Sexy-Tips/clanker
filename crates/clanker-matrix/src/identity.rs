@@ -12,7 +12,8 @@ use matrix_sdk::{
 use matrix_sdk_crypto::{
     CollectStrategy, DecryptionSettings, TrustRequirement, store::CryptoStore,
 };
-use std::{path::Path, time::Duration};
+use std::{io::Write, path::Path, time::Duration};
+use zeroize::Zeroizing;
 
 pub fn matches_identity(m: &Matrix, who: &V) -> bool {
     who["user_id"] == m.user_id && who["device_id"] == m.device_id && who["is_guest"] != true
@@ -36,7 +37,8 @@ pub async fn whoami(http: &reqwest::Client, m: &Matrix, token: &str) -> Result<(
         );
         if let Ok(r) = r
             && r.status().is_success()
-            && let Ok(who) = r.json::<V>().await
+            && let Ok(bytes) = clanker_core::bounded_body(r, 16 * 1024).await
+            && let Ok(who) = serde_json::from_slice::<V>(&bytes)
         {
             ensure!(
                 matches_identity(m, &who),
@@ -122,9 +124,57 @@ async fn confirm_identity(client: &Client, store: &SqliteCryptoStore, key: &str)
     Ok(())
 }
 
+fn print_key(mut out: impl Write, key: Zeroizing<String>) -> Result<()> {
+    writeln!(out, "{}", key.as_str())?;
+    out.flush()?;
+    Ok(())
+}
+
+async fn check_signing(client: &Client, store: &SqliteCryptoStore) -> Result<()> {
+    use matrix_sdk::ruma::api::client::keys::get_keys;
+    use matrix_sdk_crypto::types::{MasterPubkey, SelfSigningPubkey, UserSigningPubkey};
+    let user = client.user_id().context("missing user")?;
+    let mut query = get_keys::v3::Request::new();
+    query.device_keys.insert(user.to_owned(), vec![]);
+    let keys = client.send(query).await?;
+    ensure!(keys.failures.is_empty(), "incomplete identity lookup");
+    if keys.master_keys.contains_key(user)
+        || keys.self_signing_keys.contains_key(user)
+        || keys.user_signing_keys.contains_key(user)
+    {
+        let local = store
+            .load_identity()
+            .await?
+            .context(Permanent("existing signing identity".into()))?;
+        let master: MasterPubkey = keys
+            .master_keys
+            .get(user)
+            .context("missing master key")?
+            .deserialize_as_unchecked()?;
+        let signing: SelfSigningPubkey = keys
+            .self_signing_keys
+            .get(user)
+            .context("missing self-signing key")?
+            .deserialize_as_unchecked()?;
+        let users: UserSigningPubkey = keys
+            .user_signing_keys
+            .get(user)
+            .context("missing user-signing key")?
+            .deserialize_as_unchecked()?;
+        ensure!(
+            local.master_public_key().await.as_ref() == Some(&master)
+                && local.self_signing_public_key().await.as_ref() == Some(&signing)
+                && local.user_signing_public_key().await.as_ref() == Some(&users),
+            Permanent("different signing identity".into())
+        );
+    }
+    Ok(())
+}
+
 pub async fn open(m: &Matrix, dir: &Path, init: bool) -> Result<(Client, State)> {
     let token = secret("MATRIX_ACCESS_TOKEN").map_err(clanker_core::configuration)?;
-    let pass = secret("MATRIX_STORE_PASSPHRASE").map_err(clanker_core::configuration)?;
+    let pass =
+        Zeroizing::new(secret("MATRIX_STORE_PASSPHRASE").map_err(clanker_core::configuration)?);
     open_with_credentials(m, dir, init, token, &pass)
         .await
         .map_err(|e| {
@@ -158,13 +208,9 @@ pub(super) async fn open_with_credentials(
             path.is_file() || !crypto.exists(),
             Permanent("unbound Matrix crypto store".into())
         );
-        std::fs::create_dir_all(dir)
-            .context(Startup("cannot create Matrix data directory".into()))?;
     }
-    let http = clanker_core::http()?;
-    whoami(&http, m, &token)
-        .await
-        .context(Startup("Matrix whoami failed".into()))?;
+    clanker_core::private_dir(dir)
+        .context(Startup("cannot create Matrix data directory".into()))?;
     let db =
         State::open(&path, init).context(Startup("cannot open Matrix state database".into()))?;
     let pending = init && db.initializing(m)?;
@@ -173,6 +219,10 @@ pub(super) async fn open_with_credentials(
         has_crypto || pending && pinned.is_none(),
         Permanent("missing Matrix crypto store".into())
     );
+    clanker_core::private_dir(&crypto)?;
+    if has_crypto {
+        clanker_core::private_file(&crypto.join("matrix-sdk-crypto.sqlite3"), false)?;
+    }
     let store = open_store(&crypto, pass).await?;
     let account = store.load_account().await?;
     if let Some(account) = account {
@@ -202,7 +252,12 @@ pub(super) async fn open_with_credentials(
             Permanent("incomplete signing identity".into())
         );
     }
+    let http = clanker_core::http()?;
+    whoami(&http, m, &token)
+        .await
+        .context(Startup("Matrix whoami failed".into()))?;
     let mut builder = Client::builder()
+        .with_event_cache(false)
         .homeserver_url(&m.homeserver_url)
         .http_client(http)
         .request_config(RequestConfig::new().retry_limit(4))
@@ -233,8 +288,33 @@ pub(super) async fn open_with_credentials(
     let enc = client.encryption();
     enc.wait_for_e2ee_initialization_tasks().await;
     let key = enc.ed25519_key().await.context("missing device key")?;
+    const RECOVERY: &str = "clanker.pending_recovery";
+    let storage = enc.secret_storage();
+    let mut resumed = None;
     if pending {
         db.pin(&key)?;
+        let default = storage
+            .fetch_default_key_id()
+            .await
+            .context(Startup("cannot check Matrix secret storage".into()))?;
+        if let Some(raw) = default {
+            let metadata = raw
+                .deserialize()
+                .context(Permanent("malformed secret storage metadata".into()))?;
+            ensure!(
+                !metadata.key_id.is_empty(),
+                Permanent("empty secret storage key ID".into())
+            );
+            let previous = Zeroizing::new(store.get_custom_value(RECOVERY).await?.context(
+                Permanent("refusing to replace existing secret storage".into()),
+            )?);
+            resumed = Some(
+                storage
+                    .open_secret_store(std::str::from_utf8(&previous)?)
+                    .await?,
+            );
+        }
+        check_signing(&client, &store).await?;
         enc.bootstrap_cross_signing(None).await.context(Startup(
             "cross-signing failed, check account and interactive auth requirements".into(),
         ))?;
@@ -250,18 +330,7 @@ pub(super) async fn open_with_credentials(
             .is_some_and(|s| s.is_complete()),
         Permanent("missing cross-signing keys".into())
     );
-    const RECOVERY: &str = "clanker.pending_recovery";
     if pending {
-        let storage = enc.secret_storage();
-        let enabled = storage
-            .is_enabled()
-            .await
-            .context(Startup("cannot check Matrix secret storage".into()))?;
-        let previous = store.get_custom_value(RECOVERY).await?;
-        ensure!(
-            !enabled || previous.is_some(),
-            Permanent("refusing to replace existing secret storage".into())
-        );
         if m.e2ee.key_backup && !enc.backups().are_enabled().await {
             enc.recovery()
                 .enable_backup()
@@ -274,15 +343,16 @@ pub(super) async fn open_with_credentials(
         );
         // Persist the key in the SDK's encrypted store before publishing it.
         // A lost response after the remote commit must not cause a rotation.
-        let recovery = if enabled {
-            storage
-                .open_secret_store(&String::from_utf8(previous.unwrap())?)
-                .await?
+        let recovery = if let Some(previous) = resumed {
+            previous
         } else {
+            ensure!(
+                storage.fetch_default_key_id().await?.is_none(),
+                Permanent("secret storage changed during initialization".into())
+            );
             let new = matrix_sdk_crypto::secret_storage::SecretStorageKey::new();
-            store
-                .set_custom_value(RECOVERY, new.to_base58().into_bytes())
-                .await?;
+            let encoded = Zeroizing::new(new.to_base58().into_bytes());
+            store.set_custom_value(RECOVERY, encoded.to_vec()).await?;
             storage
                 .create_secret_store()
                 .with_key(&new)
@@ -290,7 +360,10 @@ pub(super) async fn open_with_credentials(
                 .context(Startup("cannot publish Matrix secret storage".into()))?
         };
         db.bind(m, &key)?;
-        println!("{}", recovery.secret_storage_key());
+        print_key(
+            std::io::stdout().lock(),
+            Zeroizing::new(recovery.secret_storage_key()),
+        )?;
         store.remove_custom_value(RECOVERY).await?;
     } else {
         db.check(m, &key)?;
@@ -299,11 +372,15 @@ pub(super) async fn open_with_credentials(
             Permanent("backup mode differs from initialized store".into())
         );
         if init && let Some(value) = store.get_custom_value(RECOVERY).await? {
+            let value = Zeroizing::new(value);
             let recovered = enc
                 .secret_storage()
-                .open_secret_store(&String::from_utf8(value)?)
+                .open_secret_store(std::str::from_utf8(&value)?)
                 .await?;
-            println!("{}", recovered.secret_storage_key());
+            print_key(
+                std::io::stdout().lock(),
+                Zeroizing::new(recovered.secret_storage_key()),
+            )?;
             store.remove_custom_value(RECOVERY).await?;
         }
     }
@@ -403,4 +480,18 @@ pub async fn verify(client: &Client, target: &str) -> Result<()> {
         Ok(())
     };
     tokio::select! {res=sync=>res,res=interactive=>res}
+}
+
+#[test]
+fn recovery_output_propagates_flush_failure() {
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    assert!(print_key(Broken, Zeroizing::new("test".to_owned())).is_err());
 }

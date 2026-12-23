@@ -6,14 +6,39 @@ use regex::Regex;
 use std::sync::LazyLock;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Trust {
+    Rejected,
     Plain,
     Unknown,
     Signed,
     Verified,
 }
 impl Trust {
+    pub fn from_device(matches: bool, device: bool, state: &VerificationState) -> Self {
+        if !matches {
+            return Self::Rejected;
+        }
+        match state {
+            VerificationState::Verified if device => Self::Verified,
+            VerificationState::Unverified(VerificationLevel::UnverifiedIdentity) if device => {
+                Self::Signed
+            }
+            VerificationState::Unverified(
+                VerificationLevel::None(_) | VerificationLevel::UnsignedDevice,
+            ) => Self::Unknown,
+            _ => Self::Rejected,
+        }
+    }
     pub fn allows(self, privileged: bool, strict: bool) -> bool {
-        self == Self::Verified || !privileged && (!strict || self == Self::Signed)
+        self != Self::Rejected
+            && (self == Self::Verified || !privileged && (!strict || self == Self::Signed))
+    }
+    pub fn permits(self, privileged: bool, strict: bool, encrypted: bool) -> bool {
+        self.allows(privileged, strict)
+            && if encrypted {
+                self != Self::Plain
+            } else {
+                !privileged && self == Self::Plain
+            }
     }
 }
 #[derive(Clone)]
@@ -27,16 +52,11 @@ impl Message {
         let raw: V = serde_json::from_str(event.raw().json().get())?;
         let trust = match event.encryption_info() {
             None => Trust::Plain,
-            Some(i) if i.sender.as_str() == string(&raw["sender"]) && i.sender_device.is_some() => {
-                match i.verification_state {
-                    VerificationState::Verified => Trust::Verified,
-                    VerificationState::Unverified(VerificationLevel::UnverifiedIdentity) => {
-                        Trust::Signed
-                    }
-                    _ => Trust::Unknown,
-                }
-            }
-            _ => Trust::Unknown,
+            Some(i) => Trust::from_device(
+                i.sender.as_str() == string(&raw["sender"]),
+                i.sender_device.is_some(),
+                &i.verification_state,
+            ),
         };
         Ok(Self {
             raw,
@@ -71,7 +91,8 @@ impl Message {
         }
     }
     pub fn regular(&self) -> bool {
-        self.raw["type"] == "m.room.message"
+        self.trust != Trust::Rejected
+            && self.raw["type"] == "m.room.message"
             && self.raw["unsigned"]["redacted_because"].is_null()
             && self.rel()["rel_type"] != "m.replace"
             && self.content()["m.new_content"].is_null()

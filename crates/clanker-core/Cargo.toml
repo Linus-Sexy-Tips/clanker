@@ -5,6 +5,7 @@ license.workspace = true
 edition.workspace = true
 
 [dependencies]
+rustix = { version = "1", features = ["process","fs"] }
 base64.workspace = true
 imagesize = { version = "0.15", default-features = false, features = ["gif","png","jpeg","webp"] }
 anyhow.workspace = true

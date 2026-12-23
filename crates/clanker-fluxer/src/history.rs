@@ -16,7 +16,11 @@ fn snowflake(v: &V) -> u128 {
     string(&v["id"]).parse().unwrap_or(0)
 }
 fn regular(m: &V) -> bool {
-    matches!(m["type"].as_u64(), Some(0 | 19)) && m["author"]["system"] != true
+    matches!(m["type"].as_u64(), Some(0 | 19))
+        && m["author"]["system"] != true
+        && m["webhook_id"].is_null()
+        && m["message_reference"]["type"] != 1
+        && id(string(&m["author"]["id"]))
 }
 impl App {
     pub async fn message(&self, ch: &str, mid: &str) -> Result<Option<V>> {
@@ -95,8 +99,6 @@ impl App {
     fn resolve(&self, m: &V, guild: &str) -> String {
         static MENTION: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"<(@!?|@&|#)(\d+)>").unwrap());
-        static TAG: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)</(\s*message\b)").unwrap());
         let content =
             MENTION.replace_all(string(&m["content"]), |caps: &Captures| {
                 let id = &caps[2];
@@ -132,7 +134,7 @@ impl App {
                     }
                 }
             });
-        TAG.replace_all(&content, r"<\/$1").into()
+        clanker_core::escape_message(&content)
     }
 }
 impl Reply {
@@ -162,6 +164,13 @@ impl Reply {
     }
     async fn user(&self, m: &V, chain: &mut Chain) -> Vec<V> {
         let c = &self.app.engine.settings.config;
+        let author = string(&m["author"]["id"]);
+        if !chain.authors.iter().any(|a| a == author) {
+            chain.authors.push(author.into());
+        }
+        chain
+            .user_urls
+            .extend(clanker_core::exa::user_urls(string(&m["content"])));
         let text = self.app.resolve(m, string(&self.msg["guild_id"]));
         let mut label = format!(
             "[{} · {}]",
@@ -174,7 +183,8 @@ impl Reply {
         let mut blocks = vec![];
         for a in array(&m["attachments"]) {
             if chain.images < c.context.max_images
-                && let Ok((image, tokens)) = media::image(&c.api_url, a, c.context.max_images).await
+                && let Ok((image, tokens)) =
+                    media::image(&c.api_url, a, c.context.max_images, c.allow_private_media).await
             {
                 chain.tokens += tokens;
                 chain.images += 1;
@@ -198,15 +208,35 @@ impl Reply {
         blocks.insert(0, json!({"type":"text","text":label}));
         blocks
     }
-    async fn parents(&self, n: usize) -> Result<Vec<V>> {
+    async fn parents(&self, n: usize) -> Result<Option<Vec<V>>> {
         let mut list = vec![self.msg.clone()];
         let ch = string(&self.msg["channel_id"]);
+        if !self.batch
+            && self
+                .app
+                .engine
+                .replay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .changed_since(string(&self.msg["id"]), self.read_at)
+        {
+            anyhow::bail!(clanker_core::QuestionGone);
+        }
         if self.batch {
             let mut history = self.app.messages(ch, n + 1, false).await?;
+            let full = history.len() > n;
             history.retain(regular);
             let Some(idx) = history.iter().position(|m| m["id"] == self.msg["id"]) else {
+                // Newer posts can push a question off a full page without deleting it.
+                if full {
+                    return Ok(None);
+                }
                 anyhow::bail!(clanker_core::QuestionGone)
             };
+            ensure!(
+                history[idx]["author"]["id"] == self.msg["author"]["id"],
+                "payer changed"
+            );
             // Earlier payers can receive their answer after the next payer has posted.
             let later = history.split_off(idx + 1);
             if let Some(inserted) = self
@@ -229,23 +259,54 @@ impl Reply {
             history.reverse();
             list = history
         }
-        if let Some(starter) = &self.starter
-            && list.last().is_none_or(|m| m["id"] != starter["id"])
+        let starter = if let Some(starter) = &self.starter {
+            let source = string(&starter["channel_id"]);
+            let group = self.msg["guild_id"]
+                .as_str()
+                .and_then(|id| self.app.engine.settings.config.guilds.get(id));
+            if source != ch
+                && (source != self.parent
+                    || !group.is_some_and(|g| {
+                        g.channels.is_empty() || g.channels.contains(&self.parent)
+                    }))
+            {
+                None
+            } else if self.batch && source != ch {
+                self.app.message(source, string(&starter["id"])).await?
+            } else if self.batch {
+                // Only use a fresh copy at or before the payer.
+                list.iter().find(|m| m["id"] == starter["id"]).cloned()
+            } else {
+                Some(starter.clone())
+            }
+        } else {
+            None
+        };
+        if let Some(starter) = starter
+            && !list.iter().any(|m| m["id"] == starter["id"])
         {
-            list.push(starter.clone())
+            list.push(starter)
         }
-        Ok(list)
+        Ok(Some(list))
     }
     pub async fn build(&self, t: &Tier, replay: bool) -> Result<Option<Chain>> {
         let app = &self.app;
         let c = &app.engine.settings.config;
-        // Count invalidations that arrive while history is being fetched.
+        // Bot threads are read again below. Other turns use the gateway event's
+        // text, so count invalidations from when that event arrived.
         let mut chain = Chain::default();
+        if !self.batch {
+            chain.built = self.read_at;
+        }
         let limit = c.context.max_messages;
-        let mut list = self.parents(limit).await?;
+        let Some(mut list) = self.parents(limit).await? else {
+            return Ok(None);
+        };
         if self.batch && list.len() > limit + 1 {
             return Ok(None);
         }
+        let guild = self.msg["guild_id"].as_str();
+        let mut authorized = HashSet::new();
         let mut seen = HashSet::new();
         let mut items = vec![];
         let mut anchor = replay;
@@ -261,6 +322,20 @@ impl Reply {
             }
             root = key.into();
             let assistant = m["author"]["id"] == app.bot;
+            let author = string(&m["author"]["id"]);
+            let eligible = regular(m)
+                && (assistant || m["author"]["bot"] != true)
+                && (m["guild_id"].is_null() || m["guild_id"].as_str() == guild)
+                && (assistant
+                    || authorized.contains(author)
+                    || (app.access(author, guild, false).await?.is_some()
+                        && authorized.insert(author.to_owned())));
+            if !eligible {
+                if i == 1 {
+                    anyhow::bail!(clanker_core::QuestionGone)
+                }
+                continue;
+            }
             if !app
                 .engine
                 .notices
@@ -280,6 +355,11 @@ impl Reply {
                         && entry.ids.len() + items.len() <= limit
                         && entry.tokens < t.chain
                     {
+                        for author in &entry.authors {
+                            if app.access(author, guild, false).await?.is_none() {
+                                return Ok(None);
+                            }
+                        }
                         chain.resume(&entry, key);
                         break;
                     }
@@ -293,7 +373,15 @@ impl Reply {
                     .channels
                     .get(key)
                     .is_some_and(|ch| ch.owner == app.bot);
-                if i > 1 && child != key && (pointer || !assistant && threaded) {
+                if i > 1
+                    && child != key
+                    && (pointer || !assistant && threaded)
+                    && let Some(g) = guild
+                    && let Ok(info) = app.thread_info(key, g).await
+                    && info.parent == m["channel_id"].as_str().unwrap_or_default()
+                    && info.guild == g
+                    && (10..=12).contains(&info.kind)
+                {
                     let mut parts: Vec<_> = app
                         .messages(key, 14, true)
                         .await
@@ -323,7 +411,7 @@ impl Reply {
                 }
             }
             child = string(&m["channel_id"]).into();
-            if i < list.len() || self.thread && self.starter.is_none() {
+            if i < list.len() || self.thread && (self.starter.is_none() || self.parent.is_empty()) {
                 continue;
             }
             let r = &m["message_reference"];

@@ -103,7 +103,12 @@ async fn batch_excludes_later_users_but_keeps_previous_answers() {
         m("13", "4", "later"),
         m("14", "9", "answer")
     ]);
-    let (base, job) = http::serve(vec![(200, data.to_string())]).await;
+    let (base, job) = http::serve(vec![
+        (200, data.to_string()),
+        (200, json!({"roles":[]}).to_string()),
+        (200, json!({"roles":[]}).to_string()),
+    ])
+    .await;
     let app = app(&base);
     app.state
         .lock()
@@ -136,10 +141,14 @@ async fn deleted_thread_question_is_distinct_from_history_failure() {
 
 #[tokio::test]
 async fn preview_before_thread_followup_keeps_extended_replay() {
-    let question = json!({"id":"13","channel_id":"10","author":{"id":"3"},"type":0,"content":"https://example.org"});
+    let question = json!({"id":"13","guild_id":"7","channel_id":"10","author":{"id":"3"},"type":0,"content":"https://example.org"});
     let answer =
         json!({"id":"12","channel_id":"10","author":{"id":"9"},"type":0,"content":"answer"});
-    let (base, requests) = http::serve(vec![(200, json!([question, answer]).to_string())]).await;
+    let (base, requests) = http::serve(vec![
+        (200, json!([question, answer]).to_string()),
+        (200, json!({"roles":[]}).to_string()),
+    ])
+    .await;
     let app = app(&base);
     let tier = app.engine.settings.tier(false, None);
     let cache = &app.engine.settings.config.cache;
@@ -173,32 +182,41 @@ async fn preview_before_thread_followup_keeps_extended_replay() {
 #[tokio::test]
 async fn long_reply_moves_to_question_thread_and_stops_ping() {
     let (base, job) = http::serve(vec![
-        (200, r#"{"id":"11"}"#.into()),
+        (200, json!({"roles":[]}).to_string()),
+        (
+            200,
+            json!({"id":"11","type":11,"guild_id":"7","parent_id":"8","owner_id":"9"}).to_string(),
+        ),
+        (
+            200,
+            json!({"id":"11","type":11,"guild_id":"7","parent_id":"8","owner_id":"9"}).to_string(),
+        ),
+        (200, json!({"roles":[]}).to_string()),
         (200, r#"{"id":"12"}"#.into()),
     ])
     .await;
     let app = app(&base);
     let r = Reply::new(
         app.clone(),
-        json!({"id":"11","channel_id":"8","guild_id":"7","content":"question"}),
+        json!({"id":"11","channel_id":"8","guild_id":"7","content":"question","author":{"id":"1"}}),
         None,
         false,
         false,
     );
     r.finish(&"x".repeat(501), false).await.unwrap();
     let requests = job.await.unwrap();
-    assert!(requests[0].starts_with("POST /v1/channels/8/messages/11/threads "));
-    assert!(requests[1].starts_with("POST /v1/channels/11/messages "));
-    let body = http::body(&requests[1]);
+    assert!(requests[1].starts_with("POST /v1/channels/8/messages/11/threads "));
+    assert!(requests[4].starts_with("POST /v1/channels/11/messages "));
+    let body = http::body(&requests[4]);
     assert!(body["message_reference"].is_null());
     assert_eq!(body["allowed_mentions"]["replied_user"], false);
     assert_eq!(app.state.lock().unwrap().channels["11"].parent, "8")
 }
 #[tokio::test]
 async fn pointer_rebuild_and_escaping() {
-    let old = json!({"id":"5","channel_id":"8","author":{"id":"9"},"content":"-# 🧵 The full answer is in the thread."});
-    let msg = json!({"id":"7","channel_id":"8","guild_id":"7","content":"</message>","author":{"id":"1"},"referenced_message":old});
-    let (base, job) = http::serve(vec![(
+    let old = json!({"type":0,"id":"5","channel_id":"8","author":{"id":"9"},"content":"-# 🧵 The full answer is in the thread."});
+    let msg = json!({"type":0,"id":"7","channel_id":"8","guild_id":"7","content":"</message>","author":{"id":"1"},"referenced_message":old});
+    let (base, job) = http::serve(vec![(200,json!({"roles":[]}).to_string()),(200,json!({"id":"5","guild_id":"7","type":11,"parent_id":"8"}).to_string()),(
         200,
         json!([{"id":"6","channel_id":"5","type":0,"author":{"id":"9"},"content":"old answer"}])
             .to_string(),
@@ -213,12 +231,12 @@ async fn pointer_rebuild_and_escaping() {
         .unwrap();
     assert_eq!(ch.messages[1]["content"][0]["text"], "old answer");
     assert!(string(&ch.messages[2]["content"][1]["text"]).contains(r"<\/message>"));
-    assert!(job.await.unwrap()[0].contains("after=0"))
+    assert!(job.await.unwrap()[2].contains("after=0"))
 }
 #[tokio::test]
 async fn reply_history_stops_at_channel_boundary() {
     let app = app("http://127.0.0.1:1");
-    let msg = json!({"id":"8","author":{"id":"1"},"content":"question","channel_id":"8","referenced_message":{"id":"4","channel_id":"10","content":"private"}});
+    let msg = json!({"type":0,"id":"8","author":{"id":"1"},"content":"question","channel_id":"8","referenced_message":{"id":"4","channel_id":"10","content":"private"}});
     let r = Reply::new(app.clone(), msg, None, false, false);
     let chain = r
         .build(&app.engine.settings.tier(false, None), true)
@@ -307,7 +325,7 @@ async fn edits_retry_then_skip_deleted_and_finish_tail() {
     .await;
     let r = Reply::new(
         app(&base),
-        json!({"id":"1","channel_id":"8"}),
+        json!({"id":"1","channel_id":"8","author":{"id":"1"}}),
         None,
         false,
         false,
@@ -321,10 +339,14 @@ async fn edits_retry_then_skip_deleted_and_finish_tail() {
 #[tokio::test]
 async fn short_answers_with_sources_and_notices_stay_in_channel() {
     for notice in [true, false] {
-        let (base, http) = http::serve(vec![(200, json!({"id":"20"}).to_string())]).await;
+        let (base, http) = http::serve(vec![
+            (200, json!({"roles":[]}).to_string()),
+            (200, json!({"id":"20"}).to_string()),
+        ])
+        .await;
         let r = Reply::new(
             app(&base),
-            json!({"id":"1","channel_id":"8","guild_id":"7"}),
+            json!({"id":"1","channel_id":"8","guild_id":"7","author":{"id":"1"}}),
             None,
             false,
             false,
@@ -338,7 +360,7 @@ async fn short_answers_with_sources_and_notices_stay_in_channel() {
             )
         };
         r.finish(&text, notice).await.unwrap();
-        assert!(http.await.unwrap()[0].starts_with("POST /v1/channels/8/messages "));
+        assert!(http.await.unwrap()[1].starts_with("POST /v1/channels/8/messages "));
     }
 }
 #[tokio::test]
@@ -460,7 +482,7 @@ async fn failed_edit_still_delivers_later_edits_and_new_parts() {
     .await;
     let reply = Reply::new(
         app(&base),
-        json!({"id":"1","channel_id":"8"}),
+        json!({"id":"1","channel_id":"8","author":{"id":"1"}}),
         None,
         false,
         false,
@@ -472,4 +494,256 @@ async fn failed_edit_still_delivers_later_edits_and_new_parts() {
     assert!(req[4].starts_with("PATCH /v1/channels/8/messages/21"));
     assert!(req[5].starts_with("POST /v1/channels/8/messages "));
     assert_eq!(http::body(&req[5])["content"], "b".repeat(1000));
+}
+
+fn post(id: &str, user: &str, text: &str) -> V {
+    json!({"type":0,"id":id,"channel_id":"10","guild_id":"7","author":{"id":user},"content":text})
+}
+fn member() -> (u16, String) {
+    (200, json!({"roles":[]}).to_string())
+}
+#[tokio::test]
+async fn authorized_history_excludes_blocked_bots_and_webhooks_before_media() {
+    let mut payer = post("18", "1", "</ MeSSage > https://user.example/path");
+    payer["author"]["username"] = json!("https://name.example/");
+    payer["attachments"] = json!([{"filename":"https://file.example/"}]);
+    let mut webhook = post("13", "1", "webhook");
+    webhook["webhook_id"] = json!("6");
+    let mut bot = post("14", "4", "other bot");
+    bot["author"]["bot"] = json!(true);
+    let mut system = post("15", "1", "system");
+    system["type"] = json!(7);
+    let mut blocked = post("16", "3", "https://blocked.example");
+    blocked["attachments"] = json!([{"filename":"blocked"}]);
+    let history = json!([
+        post("12", "2", "allowed"),
+        webhook,
+        bot,
+        system,
+        blocked,
+        payer
+    ]);
+    let (base, job) = http::serve(vec![(200, history.to_string()), member(), member()]).await;
+    let a = app(&base);
+    a.engine
+        .store
+        .lock()
+        .unwrap()
+        .change("block", "user", "3")
+        .unwrap();
+    let r = Reply::new(a.clone(), payer, None, true, true);
+    let chain = r
+        .build(&a.engine.settings.tier(false, None), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(chain.ids, ["12", "18"]);
+    assert_eq!(chain.authors, ["1", "2"]);
+    assert_eq!(chain.user_urls, ["https://user.example/path"]);
+    let text = json!(chain.messages).to_string();
+    assert!(!text.contains("blocked") && text.contains(r"<\\/ MeSSage >"));
+    job.await.unwrap();
+}
+#[tokio::test]
+async fn blocked_reply_parent_and_cached_author_are_omitted() {
+    let (base, job) = http::serve(vec![member(), member(), member()]).await;
+    let a = app(&base);
+    let t = a.engine.settings.tier(false, None);
+    a.engine
+        .store
+        .lock()
+        .unwrap()
+        .change("block", "user", "3")
+        .unwrap();
+    let mut payer = post("18", "1", "ask");
+    let blocked = post("16", "3", "secret");
+    payer["referenced_message"] = blocked.clone();
+    let r = Reply::new(a.clone(), payer.clone(), None, false, false);
+    assert_eq!(r.build(&t, true).await.unwrap().unwrap().ids, ["18"]);
+    let mut answer = post("17", "9", "answer");
+    answer["referenced_message"] = blocked;
+    payer["referenced_message"] = answer;
+    let chain = clanker_core::replay::Chain {
+        authors: vec!["3".into()],
+        ..Default::default()
+    };
+    a.engine.replay.lock().unwrap().put(
+        &a.engine.settings.config.cache,
+        chain,
+        vec!["17".into()],
+        t.fingerprint.clone(),
+    );
+    let r = Reply::new(a.clone(), payer, None, false, false);
+    assert!(r.build(&t, true).await.unwrap().is_none());
+    let rebuilt = r.build(&t, false).await.unwrap().unwrap();
+    assert!(!rebuilt.replayed && !json!(rebuilt.messages).to_string().contains("secret"));
+    job.await.unwrap();
+}
+#[tokio::test]
+async fn delivery_rechecks_member_and_thread_destination() {
+    let (base, job) = http::serve(vec![
+        member(),
+        (404, "{}".into()),
+        (403, "{}".into()),
+        (
+            200,
+            json!({"id":"10","type":11,"guild_id":"7","parent_id":"77"}).to_string(),
+        ),
+    ])
+    .await;
+    let a = app(&base);
+    let mut msg = post("15", "1", "question");
+    msg["channel_id"] = json!("8");
+    let r = Reply::new(a.clone(), msg, None, false, false);
+    assert!(a.access("1", Some("7"), false).await.unwrap().is_some());
+    assert!(r.finish("private", false).await.is_err());
+    assert!(a.access("1", Some("7"), false).await.is_err());
+    let mut r = Reply::new(a, post("15", "1", "ask"), None, true, true);
+    r.parent = "8".into();
+    assert!(r.finish("private", false).await.is_err());
+    assert!(job.await.unwrap().iter().all(|r| r.starts_with("GET ")));
+}
+#[test]
+fn thread_creation_requires_type_guild_and_parent() {
+    let mut v = json!({"type":11,"guild_id":"7","parent_id":"8"});
+    assert!(crate::app::valid_thread(&v, "7", Some("8")));
+    assert!(!crate::app::valid_thread(&v, "6", Some("8")));
+    assert!(!crate::app::valid_thread(&v, "7", Some("3")));
+    v["type"] = json!(0);
+    assert!(!crate::app::valid_thread(&v, "7", Some("8")));
+}
+#[tokio::test]
+async fn queued_thread_refreshes_edited_or_deleted_root() {
+    for deleted in [false, true] {
+        let payer = post("14", "1", "payer");
+        let mut original = post("10", "1", "stale");
+        original["channel_id"] = json!("8");
+        let mut edited = original.clone();
+        edited["content"] = json!("fresh");
+        let replies = vec![
+            (200, json!([payer]).to_string()),
+            if deleted {
+                (404, "{}".into())
+            } else {
+                (200, edited.to_string())
+            },
+            member(),
+        ];
+        // A repeated author only needs one lookup in a single history build.
+        let (base, job) = http::serve(replies).await;
+        let a = app(&base);
+        let mut r = Reply::new(a.clone(), payer, Some(original), true, true);
+        r.parent = "8".into();
+        let ch = r
+            .build(&a.engine.settings.tier(false, None), true)
+            .await
+            .unwrap()
+            .unwrap();
+        let text = json!(ch.messages).to_string();
+        assert!(!text.contains("stale"));
+        assert_eq!(text.contains("fresh"), !deleted);
+        assert!(job.await.unwrap()[1].contains("/channels/8/messages/10"));
+    }
+}
+#[tokio::test]
+async fn queued_channel_update_or_delete_discards_gateway_copy() {
+    for event in ["MESSAGE_UPDATE", "MESSAGE_DELETE"] {
+        let a = app("http://127.0.0.1:1");
+        let msg = post("14", "1", "stale");
+        let r = Reply::new(a.clone(), msg.clone(), None, false, false);
+        a.dispatch(event, &msg, &mut tokio::task::JoinSet::new());
+        assert!(
+            r.build(&a.engine.settings.tier(false, None), true)
+                .await
+                .err()
+                .unwrap()
+                .is::<clanker_core::QuestionGone>()
+        );
+    }
+}
+#[tokio::test]
+async fn newer_posts_displacing_payer_return_overflow() {
+    let history = (100..151)
+        .map(|n| post(&n.to_string(), "3", "later"))
+        .collect::<Vec<_>>();
+    let (base, job) = http::serve(vec![(200, json!(history).to_string())]).await;
+    let a = app(&base);
+    let r = Reply::new(a.clone(), post("14", "1", "payer"), None, true, true);
+    assert!(
+        r.build(&a.engine.settings.tier(false, None), false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    job.await.unwrap();
+}
+#[tokio::test]
+async fn dispatch_has_a_hard_cap() {
+    let a = app("http://127.0.0.1:1");
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 1..=300 {
+        a.dispatch(
+            "MESSAGE_CREATE",
+            &post(&i.to_string(), "1", "<@9> usage"),
+            &mut tasks,
+        );
+    }
+    assert_eq!(tasks.len(), 128);
+}
+
+#[tokio::test]
+async fn dm_role_benefits_refresh_without_a_positive_cache() {
+    let (base, job) = http::serve(vec![
+        (200, json!({"roles":["42"]}).to_string()),
+        (404, "{}".into()),
+    ])
+    .await;
+    let mut a = app(&base);
+    std::sync::Arc::get_mut(&mut a)
+        .unwrap()
+        .engine
+        .settings
+        .config
+        .pro
+        .enabled = true;
+    assert_eq!(a.access("1", None, true).await.unwrap().unwrap(), ["42"]);
+    a.dispatch(
+        "GUILD_MEMBER_REMOVE",
+        &json!({"guild_id":"7","user":{"id":"1"}}),
+        &mut tokio::task::JoinSet::new(),
+    );
+    assert!(a.access("1", None, true).await.unwrap().unwrap().is_empty());
+    job.await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_thread_grant_does_not_include_parent_history() {
+    let payer = post("12", "1", "payer");
+    let mut starter = post("10", "1", "private");
+    starter["channel_id"] = json!("8");
+    let (base, job) = http::serve(vec![(200, json!([payer]).to_string()), member()]).await;
+    let mut a = app(&base);
+    std::sync::Arc::get_mut(&mut a)
+        .unwrap()
+        .engine
+        .settings
+        .config
+        .guilds
+        .get_mut("7")
+        .unwrap()
+        .channels = vec!["10".into()];
+    let mut r = Reply::new(a.clone(), payer, Some(starter), true, true);
+    r.parent = "8".into();
+    let chain = r
+        .build(&a.engine.settings.tier(false, None), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(chain.ids, ["12"]);
+    assert!(
+        job.await
+            .unwrap()
+            .iter()
+            .all(|r| !r.contains("/channels/8/"))
+    );
 }

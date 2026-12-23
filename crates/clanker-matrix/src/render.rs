@@ -92,10 +92,11 @@ pub fn content(body: &str, notice: bool, relation: &V, edit: Option<&str>) -> V 
 // Megolm base64 expands the payload by 4/3. Leave another 16 KiB for
 // relation metadata, encryption headers, signatures, and the event envelope.
 const MAX_CONTENT: usize = 36 * 1024;
-pub fn parts(body: &str, notice: bool, rel: &V, edit: Option<&str>) -> Vec<V> {
+pub fn parts(body: &str, notice: bool, rel: &V, edit: Option<&str>) -> anyhow::Result<Vec<V>> {
     let mut max = units(body).clamp(256, 16000);
     loop {
         let mut out = vec![];
+        anyhow::ensure!(max >= 2 && !body.trim().is_empty(), "event cannot fit");
         let chunks = split(body, max);
         for (i, part) in chunks.iter().enumerate() {
             let msg = content(part, notice, rel, edit.filter(|_| i == 0));
@@ -104,8 +105,8 @@ pub fn parts(body: &str, notice: bool, rel: &V, edit: Option<&str>) -> Vec<V> {
             }
             out.push(msg);
         }
-        if out.len() == chunks.len() {
-            return out;
+        if !out.is_empty() && out.len() == chunks.len() {
+            return Ok(out);
         }
         max /= 2;
     }

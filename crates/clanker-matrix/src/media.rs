@@ -14,7 +14,12 @@ pub fn candidate(c: &V, count: usize) -> bool {
         && image::supported(string(&i["mimetype"]), &i["size"], &i["w"], &i["h"], count)
 }
 pub fn append(data: &mut Vec<u8>, chunk: &[u8], max: usize) -> Result<()> {
-    ensure!(data.len() + chunk.len() <= max, "oversize media");
+    ensure!(
+        data.len()
+            .checked_add(chunk.len())
+            .is_some_and(|n| n <= max),
+        "oversize media"
+    );
     data.extend_from_slice(chunk);
     Ok(())
 }
@@ -52,8 +57,8 @@ pub async fn download(client: &Client, c: &V, count: usize) -> Result<(V, usize)
         .bearer_auth(client.access_token().context("missing token")?)
         .timeout(Duration::from_secs(20))
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    ensure!(r.status().is_success(), "media download failed");
     ensure!(
         r.content_length().unwrap_or(0) <= max as u64,
         "oversize media"

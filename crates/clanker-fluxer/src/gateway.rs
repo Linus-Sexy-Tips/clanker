@@ -13,7 +13,10 @@ use tokio::{
     task::JoinSet,
     time::{Instant, sleep_until, timeout},
 };
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
 
 #[derive(Default)]
 struct Session {
@@ -98,8 +101,24 @@ async fn connection(
             "invalid gateway"
         );
         let mut url = url::Url::parse(&base)?;
+        ensure!(
+            url.username().is_empty() && url.password().is_none() && !base.contains('@'),
+            "gateway userinfo"
+        );
         url.set_query(Some("v=1&encoding=json"));
-        Ok::<_, anyhow::Error>(connect_async(url.as_str()).await?.0)
+        Ok::<_, anyhow::Error>(
+            connect_async_with_config(
+                url.as_str(),
+                Some(
+                    WebSocketConfig::default()
+                        .max_message_size(Some(4 * 1024 * 1024))
+                        .max_frame_size(Some(1024 * 1024)),
+                ),
+                false,
+            )
+            .await?
+            .0,
+        )
     };
     let mut ws = tokio::time::timeout_at(*deadline, connect).await??;
     let mut interval = Duration::from_secs(45);

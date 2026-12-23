@@ -27,6 +27,7 @@ pub struct Chain {
     pub created: Instant,
     /// When this turn's own content was read. Never carried over.
     pub built: Instant,
+    pub user_urls: Vec<String>,
     pub search_urls: Vec<String>,
     pub anchor: Option<String>,
 }
@@ -43,6 +44,7 @@ impl Default for Chain {
             images: 0,
             session: String::new(),
             replayed: false,
+            user_urls: vec![],
             search_urls: vec![],
             anchor: None,
         }
@@ -72,7 +74,56 @@ pub struct Replay {
     overflow: Option<Instant>,
     bytes: usize,
 }
+// Charge allocated capacities, including both copies of the answer IDs.
+// Allow space for the ordered map's hash table as well as its entries.
+pub(crate) fn retained_value(v: &V) -> Option<usize> {
+    match v {
+        V::String(s) => Some(s.capacity()),
+        V::Number(n) => Some(n.as_str().len()),
+        V::Array(a) => a
+            .iter()
+            .try_fold(a.capacity().checked_mul(size_of::<V>())?, |n, v| {
+                n.checked_add(retained_value(v)?)
+            }),
+        V::Object(o) => o.iter().try_fold(
+            o.len()
+                .max(4)
+                .checked_mul(2 * size_of::<(String, V, usize)>())?,
+            |n, (k, v)| n.checked_add(k.capacity())?.checked_add(retained_value(v)?),
+        ),
+        _ => Some(0),
+    }
+}
+
+fn retained(entry: &Entry) -> Option<usize> {
+    use std::mem::size_of;
+    let c = &entry.chain;
+    let mut n = size_of::<Entry>() + size_of::<Chain>() + 2 * size_of::<usize>();
+    for v in [
+        &c.ids,
+        &c.authors,
+        &c.user_urls,
+        &c.search_urls,
+        &entry.answers,
+    ] {
+        n = n.checked_add(v.capacity().checked_mul(size_of::<String>())?)?;
+        for s in v {
+            n = n.checked_add(s.capacity())?;
+        }
+    }
+    n = n
+        .checked_add(c.session.capacity())?
+        .checked_add(entry.fingerprint.capacity())?
+        .checked_add(c.anchor.as_ref().map_or(0, String::capacity))?;
+    n = n.checked_add(c.messages.capacity().checked_mul(size_of::<V>())?)?;
+    c.messages
+        .iter()
+        .try_fold(n, |n, v| n.checked_add(retained_value(v)?))
+}
 impl Replay {
+    pub fn changed_since(&self, id: &str, at: Instant) -> bool {
+        self.overflow.is_some_and(|t| t >= at) || self.changed.get(id).is_some_and(|t| *t >= at)
+    }
     pub fn invalidate(&mut self, id: &str) {
         let now = Instant::now();
         if self.changed.len() >= 16384 {
@@ -129,27 +180,60 @@ impl Replay {
         {
             return;
         }
-        let bytes = serde_json::to_vec(&chain.messages).unwrap().len()
-            + chain.ids.iter().map(String::len).sum::<usize>();
-        let max = c.replay_max_mb * 1024 * 1024;
+        chain.ids.extend(answers.iter().cloned());
+        chain.replayed = true;
+        let mut entry = Entry {
+            chain: Arc::new(chain),
+            answers,
+            fingerprint,
+            last: Instant::now(),
+            bytes: 0,
+        };
+        let Some(bytes) = retained(&entry) else {
+            return;
+        };
+        let Some(max) = c.replay_max_mb.checked_mul(1024 * 1024) else {
+            return;
+        };
         if bytes > max {
             return;
         }
         self.sweep(c);
-        while self.bytes + bytes > max || self.items.len() >= 2000 {
-            self.bytes -= self.items.pop_front().unwrap().bytes
+        while self.bytes > max - bytes || self.items.len() >= 2000 {
+            self.bytes -= self.items.pop_front().unwrap().bytes;
         }
-
-        chain.ids.extend(answers.clone());
-        chain.replayed = true;
-        let now = Instant::now();
+        entry.bytes = bytes;
         self.bytes += bytes;
-        self.items.push_back(Entry {
-            chain: Arc::new(chain),
-            answers,
-            fingerprint,
-            bytes,
-            last: now,
-        })
+        self.items.push_back(entry)
     }
+}
+
+#[test]
+fn overflow_rejects_only_chains_built_before_invalidation() {
+    let c = Cache::default();
+    let mut cache = Replay::default();
+    let old = Chain::default();
+    for i in 0..=16384 {
+        cache.invalidate(&i.to_string());
+    }
+    cache.put(&c, old, vec!["old".into()], "fp".into());
+    assert!(cache.get(&c, "old", "fp").is_none());
+    cache.put(&c, Chain::default(), vec!["fresh".into()], "fp".into());
+    assert!(cache.get(&c, "fresh", "fp").is_some());
+}
+#[test]
+fn replay_charges_owned_metadata_and_duplicate_answer_ids() {
+    let c = Cache {
+        replay_max_mb: 1,
+        ..Default::default()
+    };
+    let mut cache = Replay::default();
+    let mut chain = Chain::default();
+    chain.authors.push("a".repeat(200_000));
+    chain.user_urls.push("u".repeat(200_000));
+    chain.search_urls.push("s".repeat(200_000));
+    chain.anchor = Some("k".repeat(100_000));
+    chain.session = "s".repeat(100_000);
+    cache.put(&c, chain, vec!["x".repeat(100_000)], "f".repeat(100_000));
+    assert_eq!(cache.bytes, 0);
 }

@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-use crate::{
-    app::fetch,
-    event::{Message, Trust},
-    media,
-    reply::Reply,
-};
+use crate::{app::fetch, event::Message, media, reply::Reply};
 use anyhow::{Result, ensure};
 use clanker_core::{
     config::Tier,
@@ -63,7 +58,7 @@ impl Reply {
         }
         Ok(out)
     }
-    async fn latest(&self, m: &Message) -> String {
+    async fn latest(&self, m: &Message, encrypted: bool) -> String {
         // A replacement is a separate event. On cache misses retrieve the
         // author's latest edit, otherwise a streamed draft becomes history.
         if let Ok(edits) = self.relations(m.id(), RelationType::Replacement, 10).await {
@@ -72,7 +67,8 @@ impl Reply {
                     m,
                     &edit,
                     self.app.config.e2ee.strict_verification,
-                    self.room.encryption_state().is_encrypted(),
+                    encrypted,
+                    self.msg.time(),
                 ) {
                     return text.into();
                 }
@@ -90,6 +86,7 @@ impl Reply {
             ..Default::default()
         };
         let limit = c.context.max_messages;
+        let encrypted = crate::app::encrypted(&self.room).await?;
         let history = self.parents(limit).await?;
         if history.len() > limit {
             return Ok(None);
@@ -106,7 +103,10 @@ impl Reply {
             {
                 continue;
             }
-            if m.trust == Trust::Plain && self.room.encryption_state().is_encrypted() {
+            if !m
+                .trust
+                .permits(false, self.app.config.e2ee.strict_verification, encrypted)
+            {
                 continue;
             }
             let bot = m.sender() == self.app.config.user_id;
@@ -133,12 +133,7 @@ impl Reply {
                     }
                 }
             }
-            if !bot
-                && (!m
-                    .trust
-                    .allows(false, self.app.config.e2ee.strict_verification)
-                    || !self.app.allowed(&self.room, m.sender(), self.dm).await?)
-            {
+            if !bot && !self.app.allowed(&self.room, m.sender(), self.dm).await? {
                 continue;
             }
             add.push((bot, m));
@@ -153,7 +148,7 @@ impl Reply {
         for (bot, m) in add.into_iter().rev() {
             let mut blocks = Vec::new();
             let mut label = if bot {
-                self.latest(&m).await
+                self.latest(&m, encrypted).await
             } else {
                 let time = jiff::Timestamp::from_millisecond(m.time())?
                     .to_zoned_datetime(engine.settings.zone.clone());
@@ -169,9 +164,12 @@ impl Reply {
                 let body = if m.id() == self.msg.id() {
                     m.body().to_owned()
                 } else {
-                    self.latest(&m).await
+                    self.latest(&m, encrypted).await
                 };
-                let body = body.replace("</message>", r"<\/message>");
+                if matches!(string(&m.content()["msgtype"]), "m.text" | "m.emote") {
+                    chain.user_urls.extend(clanker_core::exa::user_urls(&body));
+                }
+                let body = clanker_core::escape_message(&body);
                 format!(
                     "{context}[{} · {}]\n<message>{body}</message>",
                     m.sender(),
@@ -233,13 +231,16 @@ pub fn replacement<'a>(
     edit: &'a Message,
     strict: bool,
     encrypted: bool,
+    cutoff: i64,
 ) -> Option<&'a str> {
-    if edit.sender() != original.sender()
+    if edit.time() > cutoff
+        || edit.time() < original.time()
+        || edit.sender() != original.sender()
         || edit.invalidates() != Some(original.id())
         || edit.raw["type"] != "m.room.message"
         || !edit.raw["unsigned"]["redacted_because"].is_null()
-        || !edit.trust.allows(false, strict)
-        || (encrypted && edit.trust == Trust::Plain)
+        || !edit.trust.permits(false, strict, encrypted)
+        || !original.trust.permits(false, strict, encrypted)
     {
         return None;
     }

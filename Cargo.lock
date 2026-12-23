@@ -426,6 +426,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rust_decimal",
+ "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -482,6 +483,7 @@ dependencies = [
  "toml",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]

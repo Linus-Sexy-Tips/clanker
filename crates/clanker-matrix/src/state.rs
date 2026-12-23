@@ -12,16 +12,7 @@ pub struct State {
 }
 impl State {
     pub fn open(path: &Path, init: bool) -> Result<Self> {
-        let file = if init {
-            std::fs::File::options()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(path)?
-        } else {
-            std::fs::File::options().read(true).write(true).open(path)?
-        };
+        let file = clanker_core::private_file(path, init)?;
         file.try_lock()?;
         let db = if init {
             let db = Connection::open(path)?;
@@ -47,6 +38,24 @@ impl State {
             INSERT OR IGNORE INTO pending_joins VALUES(NEW.room);
         END;
         CREATE TABLE IF NOT EXISTS initializing(slot INTEGER PRIMARY KEY,account TEXT,device TEXT,origin TEXT,backup INTEGER,fingerprint TEXT);")?;
+        if !db
+            .prepare("SELECT * FROM threads")?
+            .column_names()
+            .any(|n| n == "active")
+        {
+            db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE threads ADD COLUMN active INTEGER; UPDATE threads SET active=unixepoch(); COMMIT;")?;
+        }
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS threads_age ON threads(active);
+        CREATE TABLE IF NOT EXISTS generations(room TEXT PRIMARY KEY, epoch INTEGER NOT NULL);
+        INSERT OR IGNORE INTO generations SELECT room,random() FROM rooms;
+        CREATE TRIGGER IF NOT EXISTS joined_epoch AFTER INSERT ON rooms BEGIN
+            INSERT OR REPLACE INTO generations VALUES(NEW.room,random());
+        END;
+        CREATE TRIGGER IF NOT EXISTS left_epoch AFTER DELETE ON rooms BEGIN
+            DELETE FROM generations WHERE room=OLD.room;
+        END;",
+        )?;
         Ok(Self { db, _lock: file })
     }
     pub fn initializing(&self, m: &Matrix) -> Result<bool> {
@@ -91,9 +100,21 @@ impl State {
         );
         Ok(())
     }
+    pub fn generation(&self, room: &str) -> Result<Option<i64>> {
+        Ok(self
+            .db
+            .query_row("SELECT epoch FROM generations WHERE room=?", [room], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
     pub fn prune(&self) -> Result<usize> {
+        self.db.execute(
+            "DELETE FROM threads WHERE active<unixepoch()-?",
+            [CLAIM_SECONDS],
+        )?;
         Ok(self.db.execute(
-            "DELETE FROM claims WHERE claimed_at<unixepoch()-?",
+            "DELETE FROM claims WHERE claimed_at<unixepoch()-?-300",
             [CLAIM_SECONDS],
         )?)
     }
@@ -114,13 +135,15 @@ impl State {
         Ok(())
     }
     pub fn check(&self, m: &Matrix, key: &str) -> Result<()> {
-        let matched=self.db.query_row(
-            "SELECT count(*) FROM binding WHERE user_id=? AND device_id=? AND homeserver_url=? AND fingerprint=? AND key_backup=?",
-            params![m.user_id,m.device_id,m.homeserver_url,key,m.e2ee.key_backup],
-            |r|r.get::<_,usize>(0)
-        )?;
+        let origin=self.db.query_row(
+            "SELECT homeserver_url FROM binding WHERE user_id=? AND device_id=? AND fingerprint=? AND key_backup=? AND (SELECT count(*) FROM binding)=1",
+            params![m.user_id,m.device_id,key,m.e2ee.key_backup],|r|r.get::<_,String>(0)
+        ).optional()?;
+        let matched = origin
+            .and_then(|s| url::Url::parse(&s).ok())
+            .is_some_and(|u| url::Url::parse(&m.homeserver_url).is_ok_and(|v| u == v));
         ensure!(
-            matched == 1,
+            matched,
             clanker_core::Permanent("wrong account, device, backup mode or crypto store".into())
         );
         Ok(())
@@ -152,8 +175,14 @@ impl State {
     pub fn joined(&self, room: &str, ts: i64, peer: Option<&str>) -> Result<i64> {
         // An invite can create the room before /sync reports the join.
         // Keep it pending until that sync's checkpoint commits.
+        if let Some(peer) = peer {
+            ensure!(
+                self.peer(room)?.is_none_or(|old| old == peer),
+                "DM peer changed"
+            );
+        }
         self.db.execute(
-            "INSERT INTO rooms VALUES(?,?,?) ON CONFLICT(room) DO UPDATE SET peer=excluded.peer, joined=min(joined,excluded.joined) WHERE excluded.peer IS NOT NULL",
+            "INSERT INTO rooms VALUES(?,?,?) ON CONFLICT(room) DO UPDATE SET peer=excluded.peer WHERE excluded.peer IS NOT NULL AND rooms.peer IS NULL",
             params![room, ts, peer],
         )?;
         Ok(self
@@ -161,6 +190,12 @@ impl State {
             .query_row("SELECT joined FROM rooms WHERE room=?", [room], |r| {
                 r.get(0)
             })?)
+    }
+    pub fn bind_peer(&self, room: &str, peer: &str) -> Result<bool> {
+        Ok(self.db.execute(
+            "UPDATE rooms SET peer=?1 WHERE room=?2 AND (peer IS NULL OR peer=?1)",
+            [peer, room],
+        )? == 1)
     }
     pub fn peer(&self, room: &str) -> Result<Option<String>> {
         Ok(self
@@ -178,19 +213,20 @@ impl State {
         Ok(())
     }
     pub fn remember(&self, room: &str, root: &str) -> Result<()> {
-        self.db
-            .execute("INSERT OR IGNORE INTO threads VALUES(?,?)", [room, root])?;
+        self.db.execute(
+            "INSERT OR REPLACE INTO threads VALUES(?,?,unixepoch())",
+            [room, root],
+        )?;
         Ok(())
     }
     pub fn known(&self, room: &str, root: &str) -> Result<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM threads WHERE room=? AND root=?)",
+        Ok(self.db.execute(
+            "UPDATE threads SET active=unixepoch() WHERE room=? AND root=?",
             [room, root],
-            |r| r.get(0),
-        )?)
+        )? == 1)
     }
     pub fn claim(&self, id: &str, ts: i64, boundary: i64, initial: bool) -> Result<bool> {
-        if ts < boundary || id.is_empty() {
+        if ts < boundary || ts > clanker_core::now() + 300_000 || id.is_empty() {
             return Ok(false);
         }
         let inserted = self

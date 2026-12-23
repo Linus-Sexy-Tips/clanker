@@ -149,17 +149,27 @@ impl Rest {
             let status = res.status();
             let headers = res.headers().clone();
             let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
-            let bytes = res.bytes().await.map_err(|_| Error(0, String::new()))?;
+            let bytes = clanker_core::bounded_body(
+                res,
+                if status.is_success() {
+                    8 * 1024 * 1024
+                } else {
+                    64 * 1024
+                },
+            )
+            .await
+            .map_err(|_| Error(0, String::new()))?;
             let v: V = serde_json::from_slice(&bytes).unwrap_or_default();
             let bucket = match header("x-ratelimit-bucket") {
                 "" => route.clone(),
                 s => format!("{major}/{s}"),
             };
             let mut rates = self.rates.lock().await;
-            if rates.routes.len() > 20000 {
+            if rates.routes.len() >= 20000 || rates.reset.len() >= 20000 {
                 rates.routes.clear();
                 rates.reset.retain(|_, t| *t > Instant::now())
             }
+            ensure!(rates.reset.len() < 20000, "too many rate buckets");
             rates.routes.insert(route.clone(), bucket.clone());
             if status.as_u16() == 429 && limits < 3 && !path.ends_with("/typing") {
                 let wait = seconds(

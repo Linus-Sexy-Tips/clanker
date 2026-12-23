@@ -10,7 +10,7 @@
 
 The bot leaves unlisted communities by default. Each listed community can restrict channels and grant access to everyone or selected roles. Direct user grants apply across listed communities. One-to-one DMs require direct access. Group DMs have a separate switch.
 
-User and bot-role mentions, replies to the bot, and messages in its threads can start turns. The adapter ignores other bots, webhooks, and system events. Replies suppress mentions. Long answers can move into a public thread. The adapter splits replies at 4,000 UTF-16 units and reopens code fences across parts.
+User and bot-role mentions, replies to the bot, and messages in its threads can start turns. The adapter ignores other bots, webhooks, and system events. Replies can notify the asker. Text in an answer cannot trigger user, role, or everyone mentions. Long answers can move into a public thread. The adapter splits replies at 4,000 UTF-16 units and reopens code fences across parts.
 
 ## Matrix
 
@@ -36,7 +36,7 @@ The plain body accompanies Markdown rendered with a fixed set of HTML elements. 
 
 ## Context
 
-The model sees the selected reply chain or thread. Author and time labels separate user messages. Images must be PNG, JPEG, GIF, or WebP, at most 5 MiB each and 8,000 pixels on either axis. The configured count and context budgets apply to the chain. Other attachments contribute metadata only.
+The model sees the selected reply chain or thread. Author and time labels separate user messages. Images must be PNG, JPEG, GIF, or WebP, at most 5 MiB each and 8,000 pixels on either axis, with at most 32 million pixels in total. The configured count and context budgets apply to the chain. Other attachments contribute metadata only. Exa can fetch URLs from authorized human text and search results. Generated labels and attachment names do not grant fetch permission.
 
 Matrix downloads media from the configured homeserver through the authenticated client v1 endpoint. The adapter enforces the byte limit while reading. The SDK decrypts encrypted attachments and checks their ciphertext hashes before the image parser runs.
 
@@ -50,12 +50,12 @@ All authorized users can run `help` and `usage`. Admins can inspect `status`, `u
 
 The ledger records provider charges in millionths of a US dollar. Anthropic costs use model prices and reported token counts. OpenCode and Neuralwatt return costs with their responses. Exa charges count toward the same request. The selected timezone sets daily and monthly boundaries.
 
-With limits enabled, zero blocks spending. Calls already in progress can exceed a cap. A completed call without cost metadata uses reported token counts and an explicit model price when available. Only Anthropic has built-in prices. Otherwise the ledger records known charges, counts the missing component as zero, flags incomplete totals, and alerts the owner once per provider per day. Spending continues until a configured cap is reached. Interrupted streams retain reported usage and known charges. Failed or truncated calls do not trigger missing-cost warnings. Disabling caps leaves accounting, cooldowns, per-user serialization, queue limits, and tool budgets in place.
+With limits enabled, zero blocks spending. Calls already in progress can exceed a cap. A completed call without cost metadata uses reported token counts and an explicit model price when available. Only Anthropic has built-in prices. Otherwise the ledger records known charges, counts the missing component as zero, flags incomplete totals, and alerts the owner once per provider per day. A failed ledger write suspends new paid requests until the pending charges are written. Interrupted streams retain reported usage and known charges. Failed or truncated calls do not trigger missing-cost warnings. Disabling caps leaves accounting, cooldowns, per-user serialization, queue limits, and tool budgets in place.
 
 ## Storage
 
 The Fluxer ledger accepts the existing SQLite schema at user version 4. Both instances keep access overrides and owner settings in their own ledger. Matrix stores account and device binding, a public key fingerprint, room boundaries, DM peers, thread roots, sync progress, and event claims in a separate state database.
 
-The bot commits a unique event claim before paid work. The bot retains claims for 30 days and ignores requests older than that window or the room’s join boundary. A crash can lose queued work or an unfinished answer. The bot does not automatically retry those turns after restart.
+The bot commits a unique event claim before paid work. The bot allows five minutes of clock skew and keeps claims for 30 days plus that margin. It prunes thread roots after 30 days of inactivity and ignores requests older than that window or the room’s join boundary. A crash can lose queued work or an unfinished answer. The bot does not automatically retry those turns after restart.
 
-The SDK protects private data in its SQLite stores with a passphrase. The ledger and Matrix state database do not use whole-file encryption. Protect the host volume and its backups. Matrix secret storage holds encrypted cross-signing secrets. Server-side room-key backup is a separate opt-in at initialization.
+Clanker disables the SDK event cache. The SDK protects private data in its SQLite stores with a passphrase. The ledger and Matrix state database do not use whole-file encryption. Protect the host volume and its backups. Matrix secret storage holds encrypted cross-signing secrets. Server-side room-key backup is a separate opt-in at initialization.

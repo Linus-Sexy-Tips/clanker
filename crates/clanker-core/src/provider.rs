@@ -29,7 +29,11 @@ pub struct Frame {
     pub text: String,
     pub status: String,
 }
+#[async_trait::async_trait]
 pub trait Billing {
+    async fn authorized(&self) -> bool {
+        true
+    }
     fn stop_reason(&self) -> Option<&'static str>;
     fn deadline(&self) -> Instant {
         Instant::now() + Duration::from_secs(3600)
@@ -41,6 +45,7 @@ pub enum Outcome {
     Answer(String, bool),
     Notice(String),
     Rebuild,
+    AccessChanged,
     Failed,
 }
 pub fn timeout(t: &Tier) -> Duration {
@@ -148,7 +153,7 @@ impl Providers {
         tx: &watch::Sender<Frame>,
     ) -> Outcome {
         let deadline = bill.deadline();
-        let mut web = Web::new(&chain.messages, &chain.search_urls, t.searches, t.fetches);
+        let mut web = Web::new(&chain.user_urls, &chain.search_urls, t.searches, t.fetches);
         for m in &chain.messages {
             if m["role"] == "assistant" {
                 web.sources.documents(crate::array(&m["content"]))
@@ -163,13 +168,21 @@ impl Providers {
         } else {
             0
         };
+        let mut budget = wire::Budget::default();
+        let mut remaining = t.clone();
         for turn in 0..=(t.searches + t.fetches + 3) {
-            let body = wire::body(c, t, &chain.messages, checkpoint);
+            let body = wire::body(c, &remaining, &chain.messages, checkpoint);
+            if estimate(&body) > t.max_request_tokens {
+                return incomplete(&mut web, &text, "The request reached its context limit.");
+            }
             let mut retries = 0;
             let mut broken = false;
             let stream = loop {
                 if Instant::now() >= deadline {
                     return Outcome::Failed;
+                }
+                if !bill.authorized().await {
+                    return Outcome::AccessChanged;
                 }
                 if let Some(reason) = bill.stop_reason() {
                     return incomplete(&mut web, &text, reason);
@@ -217,12 +230,12 @@ impl Providers {
                         return Outcome::Rebuild;
                     }
                     let detail = if let Some(r) = r {
-                        timeout_at(deadline, r.text())
+                        timeout_at(deadline, crate::bounded_body(r, 64 * 1024))
                             .await
                             .ok()
                             .and_then(Result::ok)
+                            .map(|v| String::from_utf8_lossy(&v).to_lowercase())
                             .unwrap_or_default()
-                            .to_lowercase()
                     } else {
                         String::new()
                     };
@@ -243,10 +256,11 @@ impl Providers {
                     return Outcome::Failed;
                 }
                 let mut state = Stream::default();
-                let ok = matches!(
-                    timeout_at(deadline, read(r.unwrap(), nw, &mut state, &text, tx)).await,
-                    Ok(Ok(()))
-                );
+                state.budget = std::mem::take(&mut budget);
+                let read = timeout_at(deadline, read(r.unwrap(), nw, &mut state, &text, tx)).await;
+                budget = std::mem::take(&mut state.budget);
+                let limited = matches!(&read,Ok(Err(e)) if e.is::<wire::Limit>());
+                let ok = matches!(read, Ok(Ok(())));
                 if !ok {
                     tracing::warn!(
                         provider = t.provider,
@@ -271,12 +285,37 @@ impl Providers {
                             c.prices.get(&t.model).cloned()
                         },
                     );
-                    chain.tokens += usage.output as usize;
+                    if c.tools.provider != "exa" {
+                        let used = |name: &str, count: i64| {
+                            (count.max(0) as usize).max(
+                                state
+                                    .blocks
+                                    .iter()
+                                    .filter(|b| b["type"] == "server_tool_use" && b["name"] == name)
+                                    .count(),
+                            )
+                        };
+                        remaining.searches = remaining
+                            .searches
+                            .saturating_sub(used("web_search", usage.search));
+                        remaining.fetches = remaining
+                            .fetches
+                            .saturating_sub(used("web_fetch", usage.fetch));
+                    }
+                    chain.tokens = chain.tokens.saturating_add(usage.output as usize);
                     let known = usage.cost;
                     bill.record(
                         &t.provider,
                         usage,
                         if ok { cost } else { cost.or(Some(known)) },
+                    );
+                }
+                if limited {
+                    text.push_str(&state.text);
+                    return incomplete(
+                        &mut web,
+                        &text,
+                        "Answer stopped at the response size limit.",
                     );
                 }
                 if ok {
@@ -337,6 +376,9 @@ impl Providers {
                         if let Ok((path, body)) = request {
                             if Instant::now() >= deadline {
                                 return Outcome::Failed;
+                            }
+                            if !bill.authorized().await {
+                                return Outcome::AccessChanged;
                             }
                             if let Some(reason) = bill.stop_reason() {
                                 return incomplete(&mut web, &text, reason);
@@ -427,6 +469,27 @@ impl Providers {
         )
     }
 }
+// Match the history estimate of two UTF-8 bytes per token, including
+// structural overhead. Base64 images are billed by patches, not bytes.
+fn estimate(v: &V) -> usize {
+    fn bytes(v: &V) -> usize {
+        match v {
+            V::Array(a) => 2 + a.iter().map(|v| bytes(v) + 1).sum::<usize>(),
+            V::Object(_)
+                if v["type"] == "image" && v["source"]["type"] == "base64"
+                    || v["type"] == "image_url"
+                        && string(&v["image_url"]["url"]).starts_with("data:image/") =>
+            {
+                9600
+            }
+            V::Object(o) => 2 + o.iter().map(|(k, v)| k.len() + 4 + bytes(v)).sum::<usize>(),
+            V::String(s) => s.len() + 2,
+            V::Number(n) => n.as_str().len(),
+            _ => 5,
+        }
+    }
+    bytes(v).div_ceil(2)
+}
 fn incomplete(web: &mut Web, text: &str, note: &str) -> Outcome {
     if text.trim().is_empty() {
         Outcome::Notice(note.into())
@@ -442,22 +505,28 @@ async fn read(
     tx: &watch::Sender<Frame>,
 ) -> Result<()> {
     let mut buf = Vec::new();
-    let mut total = 0;
-    let mut scanned = 0;
+    let mut last = None;
+    let remaining = 16 * 1024 * 1024 - state.budget.bytes;
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|n| n <= remaining as u64),
+        wire::Limit
+    );
     while let Some(bytes) = response.chunk().await? {
-        total += bytes.len();
-        anyhow::ensure!(total <= 64 * 1024 * 1024, "stream too large");
-        buf.extend_from_slice(&bytes);
-        let mut start = 0;
-        for (i, &b) in buf.iter().enumerate().skip(scanned) {
-            if b == b'\n' {
-                state.line(std::str::from_utf8(&buf[start..i])?.trim_end(), nw)?;
-                start = i + 1
+        wire::Budget::charge(&mut state.budget.bytes, bytes.len(), 16 * 1024 * 1024)?;
+        for segment in bytes.split_inclusive(|b| *b == b'\n') {
+            anyhow::ensure!(segment.len() <= 1024 * 1024 - buf.len(), wire::Limit);
+            buf.extend_from_slice(segment);
+            if segment.ends_with(b"\n") {
+                state.line(std::str::from_utf8(&buf)?.trim_end(), nw)?;
+                buf.clear();
             }
         }
-        buf.drain(..start);
-        scanned = buf.len();
-        if !state.text.is_empty() || !state.status.is_empty() {
+        if (!state.text.is_empty() || !state.status.is_empty())
+            && last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(250))
+        {
+            last = Some(Instant::now());
             tx.send_replace(Frame {
                 text: format!("{prefix}{}", state.text),
                 status: state.status.clone(),

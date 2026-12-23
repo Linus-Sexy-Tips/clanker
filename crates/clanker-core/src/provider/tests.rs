@@ -218,7 +218,9 @@ async fn rejected_preserved_thinking_rebuilds_only_on_initial_call() {
 
 #[derive(Default)]
 struct PlatformProbe {
+    denied: bool,
     overflow: bool,
+    too_long: bool,
     history_error: bool,
     question_gone: bool,
     notices: Mutex<Vec<bool>>,
@@ -230,7 +232,7 @@ struct PlatformProbe {
 #[async_trait::async_trait]
 impl crate::engine::Platform for PlatformProbe {
     async fn authorize(&self, _: &crate::engine::Turn) -> Result<Option<Vec<String>>> {
-        Ok(Some(vec![]))
+        Ok((!self.denied).then(Vec::new))
     }
     async fn history(&self, _: &Tier, replay: bool) -> Result<Option<Chain>> {
         self.builds.lock().unwrap().push(replay);
@@ -240,7 +242,7 @@ impl crate::engine::Platform for PlatformProbe {
         if self.history_error {
             anyhow::bail!("history unavailable");
         }
-        if self.overflow && replay {
+        if self.too_long || self.overflow && replay {
             return Ok(None);
         }
         let mut ch = chain();
@@ -271,7 +273,7 @@ impl crate::engine::Platform for PlatformProbe {
     fn state(&self) -> String {
         "connected".into()
     }
-    fn presence(&self, _: String) {}
+    async fn presence(&self, _: String) {}
 }
 fn turn() -> crate::engine::Turn {
     crate::engine::Turn {
@@ -589,4 +591,181 @@ async fn missing_exa_cost_remains_unknown() {
         assert_eq!(cost, None);
         job.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn command_refresh_and_ledger_block_prevent_mutation() {
+    for denied in [true, false] {
+        let s = settings();
+        let db = crate::store::Store::open(":memory:").unwrap();
+        if !denied {
+            db.change("block", "user", "1").unwrap();
+        }
+        let engine = crate::engine::Engine::new(s, db, client("unused".into(), "anthropic"));
+        let p = PlatformProbe {
+            denied,
+            ..Default::default()
+        };
+        let mut r = turn();
+        r.command = Some(crate::commands::Command::Setting(
+            "presence".into(),
+            Some("updated".into()),
+        ));
+        let _ = engine.run(&p, r).await;
+        assert!(
+            engine
+                .store
+                .lock()
+                .unwrap()
+                .setting("presence")
+                .unwrap()
+                .is_none()
+        );
+        assert!(p.replies.lock().unwrap().is_empty());
+    }
+}
+#[test]
+fn malformed_blocks_and_excessive_arguments_fail_cleanly() {
+    let mut stream = Stream::default();
+    for block in [json!(1), json!(false), json!([]), V::Null] {
+        assert!(
+            stream
+                .line(
+                    &format!(
+                        "data: {}",
+                        json!({"type":"content_block_start","content_block":block})
+                    ),
+                    false
+                )
+                .is_err()
+        );
+    }
+    let huge = json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"x".repeat(524289)}}]}}]});
+    assert!(
+        stream
+            .line(&format!("data: {huge}"), true)
+            .unwrap_err()
+            .is::<wire::Limit>()
+    );
+    let mut stream = Stream::default();
+    for i in 0..512 {
+        let v = json!({"type":"content_block_start","index":i,"content_block":{"type":"text"}});
+        stream.line(&format!("data: {v}"), false).unwrap();
+    }
+    assert!(
+        stream
+            .line(
+                r#"data: {"type":"content_block_start","index":512,"content_block":{}}"#,
+                false
+            )
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn large_unfinished_line_stops_without_retry() {
+    let s = settings();
+    let t = s.tier(false, None);
+    let (url, job) = http::serve(vec![(200, "x".repeat(1024 * 1024 + 1))]).await;
+    let result = client(url, "anthropic")
+        .run(
+            &s.config,
+            &t,
+            &mut chain(),
+            &Ledger::default(),
+            &watch::channel(Frame::default()).0,
+        )
+        .await;
+    assert!(matches!(result, Outcome::Notice(_)));
+    job.await.unwrap();
+}
+#[tokio::test]
+async fn continuation_checks_request_budget_and_remaining_native_tools() {
+    for limit in [true, false] {
+        let mut s = settings();
+        s.config.tools.provider = "anthropic".into();
+        let mut t = s.tier(false, None);
+        t.searches = 2;
+        if limit {
+            t.max_request_tokens = estimate(&body(&s.config, &t, &chain().messages, 0)) + 10;
+        }
+        let mut responses = vec![(
+            200,
+            events(
+                json!({"type":"server_tool_use","name":"web_search","id":"a"}),
+                "pause_turn",
+                json!({"server_tool_use":{"web_search_requests":1}}),
+            ),
+        )];
+        if !limit {
+            responses.push((
+                200,
+                events(json!({"type":"text","text":"fine"}), "end_turn", json!({})),
+            ));
+        }
+        let (url, job) = http::serve(responses).await;
+        let result = client(url, "anthropic")
+            .run(
+                &s.config,
+                &t,
+                &mut chain(),
+                &Ledger::default(),
+                &watch::channel(Frame::default()).0,
+            )
+            .await;
+        let requests = job.await.unwrap();
+        if limit {
+            assert!(matches!(result, Outcome::Notice(_)))
+        } else {
+            assert_eq!(http::body(&requests[1])["tools"][0]["max_uses"], 1);
+        }
+    }
+}
+#[tokio::test]
+async fn body_limits_reject_length_and_chunked_excess() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for headers in [
+        "Content-Length: 9\r\n\r\n123456789",
+        "Transfer-Encoding: chunked\r\n\r\n4\r\n1234\r\n5\r\n56789\r\n0\r\n\r\n",
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let job = tokio::spawn(async move {
+            let (mut io, _) = listener.accept().await.unwrap();
+            let mut req = [0; 2048];
+            let _ = io.read(&mut req).await.unwrap();
+            io.write_all(format!("HTTP/1.1 200 OK\r\n{headers}").as_bytes())
+                .await
+                .unwrap();
+        });
+        let res = crate::http().unwrap().get(url).send().await.unwrap();
+        assert!(crate::bounded_body(res, 8).await.is_err());
+        job.await.unwrap();
+    }
+}
+
+#[test]
+fn request_ids_are_bounded_and_log_safe() {
+    let mut headers = reqwest::header::HeaderMap::new();
+    for value in ["a b".to_owned(), "secret=value".into(), "x".repeat(129)] {
+        headers.insert("request-id", value.parse().unwrap());
+        assert_eq!(request_id(&headers), None);
+    }
+    headers.insert("request-id", "abc-123".parse().unwrap());
+    assert_eq!(request_id(&headers), Some("abc-123"));
+}
+
+#[tokio::test]
+async fn persistent_history_overflow_sends_too_long_notice() {
+    let engine = crate::engine::Engine::new(
+        settings(),
+        crate::store::Store::open(":memory:").unwrap(),
+        client("unused".into(), "anthropic"),
+    );
+    let p = PlatformProbe {
+        too_long: true,
+        ..Default::default()
+    };
+    engine.run(&p, turn()).await.unwrap();
+    assert_eq!(*p.builds.lock().unwrap(), [true, false]);
+    assert!(p.replies.lock().unwrap()[0].contains("too long"));
 }

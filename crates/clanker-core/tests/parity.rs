@@ -291,10 +291,7 @@ fn exa_domain_and_provenance() {
     let mut tools = Config::default().tools;
     tools.provider = "exa".into();
     let mut web = Web::new(
-        &[
-            json!({"role":"assistant","content":[{"type":"text","text":"https://model.example"}]}),
-            json!({"role":"user","content":[{"type":"text","text":"https://human.example/path."},{"type":"tool_result","content":"https://page.example"}]}),
-        ],
+        &clanker_core::exa::user_urls("https://human.example/path."),
         &[],
         1,
         3,
@@ -360,7 +357,7 @@ fn path_errors_exclude_values() {
         ("[limits]\nmax_queue=257", "limits.max_queue"),
         ("[tools.web_fetch]\nmax_uses=11", "tools.web_fetch.max_uses"),
         ("[model]\nmax_tokens='sensitive'", "model.max_tokens"),
-        ("[pro]\nunknown=true", "pro.unknown"),
+        ("[pro]\nunknown=true", "pro: unknown field"),
         (
             "[[limits.overrides]]\nuser='no'\nuser_daily_usd=3",
             "limits.overrides[0].user",
@@ -411,9 +408,9 @@ fn punctuation_domain_policy_budget_and_fetch_citations() {
         .config
         .tools;
     let mut web = Web::new(
-        &[
-            json!({"role":"user","content":[{"type":"text","text":"HTTPS://a.example/a? https://a.example/b: (https://a.example/c). [https://a.example/d](https://a.example/e) <https://a.example/f>"}]}),
-        ],
+        &clanker_core::exa::user_urls(
+            "HTTPS://a.example/a? https://a.example/b: (https://a.example/c). [https://a.example/d](https://a.example/e) <https://a.example/f>",
+        ),
         &[],
         1,
         6,
@@ -545,4 +542,39 @@ fn nested_shorter_fence_does_not_end_citation_protection() {
     let code = "\x60\x60\x60\x60md\n\x60\x60\x60\n[1]\n\x60\x60\x60\n\x60\x60\x60\x60";
     let text = sources.finish(&format!("[2]\n{code}\n[1]"));
     assert!(text.starts_with(&format!("[1]\n{code}\n[2]")));
+}
+
+#[test]
+fn endpoints_and_diagnostics_reject_unsafe_values() {
+    for raw in [
+        "api_url='http://remote.example'",
+        "api_url='https://sensitive@remote.example'",
+        "gateway_url='ws://remote.example'",
+        "[guilds.sensitive]\neveryone=true",
+        "[prices.sensitive]\ninput='sensitive'",
+        "sensitive=true",
+    ] {
+        let err = Settings::parse(&format!("owner_id='1'\n{raw}"), Path::new("."))
+            .err()
+            .unwrap();
+        assert!(!err.to_string().contains("sensitive"), "{err}");
+    }
+    assert!(
+        Settings::parse(
+            "owner_id='1'\napi_url='http://[::1]'\ngateway_url='ws://localhost'",
+            Path::new(".")
+        )
+        .is_ok()
+    );
+}
+#[test]
+fn closing_tags_are_escaped_for_both_platforms() {
+    for tag in [
+        "</message>",
+        "</MESSAGE >",
+        "</ \tMessage foo>",
+        "</\nmessage>",
+    ] {
+        assert!(clanker_core::escape_message(tag).starts_with(r"<\/"));
+    }
 }

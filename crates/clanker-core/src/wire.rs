@@ -128,15 +128,42 @@ pub fn body(c: &Config, t: &Tier, messages: &[V], checkpoint: usize) -> V {
                 .iter_mut()
                 .rev()
                 .find(|m| m["role"] == "user")
-            && let Some(last) = m["content"].as_array_mut().and_then(|a| a.last_mut())
+            && let Some(last) = m
+                .get_mut("content")
+                .and_then(V::as_array_mut)
+                .and_then(|a| a.last_mut())
+                .and_then(V::as_object_mut)
         {
-            last["cache_control"] = json!({"type":"ephemeral"})
+            last.insert("cache_control".into(), json!({"type":"ephemeral"}));
         }
     }
     b
 }
+#[derive(Debug)]
+pub struct Limit;
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("provider output limit")
+    }
+}
+impl std::error::Error for Limit {}
+#[derive(Default)]
+pub struct Budget {
+    pub bytes: usize,
+    retained: usize,
+    blocks: usize,
+    citations: usize,
+    arguments: usize,
+}
+impl Budget {
+    pub fn charge(used: &mut usize, add: usize, max: usize) -> Result<()> {
+        *used = used.checked_add(add).filter(|n| *n <= max).ok_or(Limit)?;
+        Ok(())
+    }
+}
 #[derive(Default)]
 pub struct Stream {
+    pub budget: Budget,
     pub usage: V,
     pub blocks: Vec<V>,
     pub text: String,
@@ -193,6 +220,13 @@ impl Stream {
         }
         let v: V = serde_json::from_str(raw)?;
         ensure!(v["error"].is_null(), "stream error");
+        // JSON arrays and maps may cost far more than their wire representation.
+        // Charge the whole event, even when only a subset is retained.
+        Budget::charge(
+            &mut self.budget.retained,
+            crate::replay::retained_value(&v).ok_or(Limit)?,
+            256 * 1024 * 1024,
+        )?;
         if nw {
             self.merge(&v["usage"]);
             let choice = &v["choices"][0];
@@ -203,6 +237,14 @@ impl Stream {
                 .unwrap_or(string(&d["reasoning"]));
             for call in array(&d["tool_calls"]) {
                 let i = call["index"].as_u64().unwrap_or(0) as usize;
+                if !self.calls.contains_key(&i) {
+                    Budget::charge(&mut self.budget.blocks, 1, 512)?;
+                }
+                Budget::charge(
+                    &mut self.budget.arguments,
+                    string(&call["function"]["arguments"]).len(),
+                    512 * 1024,
+                )?;
                 let b = self
                     .calls
                     .entry(i)
@@ -236,6 +278,13 @@ impl Stream {
             "content_block_start" => {
                 ensure!(i == self.blocks.len(), "block order");
                 let b = &v["content_block"];
+                ensure!(b.is_object(), "invalid content block");
+                Budget::charge(&mut self.budget.blocks, 1, 512)?;
+                Budget::charge(
+                    &mut self.budget.citations,
+                    array(&b["citations"]).len(),
+                    512,
+                )?;
                 self.text += string(&b["text"]);
                 self.blocks.push(b.clone());
                 self.status.clear();
@@ -244,24 +293,33 @@ impl Stream {
                 let b = self
                     .blocks
                     .get_mut(i)
-                    .ok_or_else(|| anyhow::anyhow!("bad index"))?;
+                    .and_then(V::as_object_mut)
+                    .ok_or_else(|| anyhow::anyhow!("bad block"))?;
                 match string(&d["type"]) {
                     "text_delta" => {
                         self.text += string(&d["text"]);
-                        append(&mut b["text"], &d["text"])
+                        append(b.entry("text").or_insert(V::Null), &d["text"])
                     }
-                    "thinking_delta" => append(&mut b["thinking"], &d["thinking"]),
-                    "signature_delta" => append(&mut b["signature"], &d["signature"]),
+                    "thinking_delta" => {
+                        append(b.entry("thinking").or_insert(V::Null), &d["thinking"])
+                    }
+                    "signature_delta" => {
+                        append(b.entry("signature").or_insert(V::Null), &d["signature"])
+                    }
                     "input_json_delta" => {
+                        Budget::charge(
+                            &mut self.budget.arguments,
+                            string(&d["partial_json"]).len(),
+                            512 * 1024,
+                        )?;
                         *self.partial.entry(i).or_default() += string(&d["partial_json"])
                     }
                     "citations_delta" => {
-                        if !b["citations"].is_array() {
-                            b["citations"] = json!([])
-                        }
-                        b["citations"]
+                        Budget::charge(&mut self.budget.citations, 1, 512)?;
+                        b.entry("citations")
+                            .or_insert_with(|| json!([]))
                             .as_array_mut()
-                            .unwrap()
+                            .ok_or_else(|| anyhow::anyhow!("invalid citations"))?
                             .push(d["citation"].clone());
                     }
                     _ => {}
@@ -275,7 +333,12 @@ impl Stream {
                         .blocks
                         .get_mut(i)
                         .ok_or_else(|| anyhow::anyhow!("invalid block index"))?;
-                    b["input"] = serde_json::from_str(&s).unwrap_or(json!({}));
+                    b.as_object_mut()
+                        .ok_or_else(|| anyhow::anyhow!("invalid block"))?
+                        .insert(
+                            "input".into(),
+                            serde_json::from_str(&s).unwrap_or(json!({})),
+                        );
                     self.status = status(b);
                 }
             }

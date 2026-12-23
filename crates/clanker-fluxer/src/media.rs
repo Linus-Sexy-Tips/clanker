@@ -22,15 +22,18 @@ fn public(ip: IpAddr) -> bool {
         }
         IpAddr::V6(a) => {
             a.segments()[0] & 0xe000 == 0x2000
-                && !matches!(a.segments(), [0x2001, 0xdb8, ..] | [0x2002, ..])
+                && !matches!(
+                    a.segments(),
+                    [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, 0..=0xfff, ..]
+                )
         }
     }
 }
-fn allowed(api: &Url, target: &Url) -> bool {
+fn allowed(api: &Url, target: &Url, private: bool) -> bool {
     if !target.username().is_empty() || target.password().is_some() {
         return false;
     }
-    if api.scheme() == "http" && target.origin() == api.origin() {
+    if private && target.origin() == api.origin() {
         return true;
     }
     let Some(domain) = target.domain() else {
@@ -50,14 +53,14 @@ fn allowed(api: &Url, target: &Url) -> bool {
             .iter()
             .any(|d| matches(h, d)))
 }
-async fn bytes(api: &Url, mut url: Url, limit: usize) -> Result<Vec<u8>> {
+async fn bytes(api: &Url, mut url: Url, limit: usize, private: bool) -> Result<Vec<u8>> {
     for _ in 0..=5 {
-        ensure!(allowed(api, &url), "untrusted media host");
+        ensure!(allowed(api, &url, private), "untrusted media host");
         let host = url.host_str().context("missing host")?;
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none());
-        if url.scheme() == "https" {
+        if !private || api.origin() != url.origin() {
             let addrs: Vec<_> =
                 tokio::net::lookup_host((host, url.port_or_known_default().unwrap()))
                     .await?
@@ -68,7 +71,7 @@ async fn bytes(api: &Url, mut url: Url, limit: usize) -> Result<Vec<u8>> {
             );
             builder = builder.resolve_to_addrs(host, &addrs);
         }
-        let mut r = builder.build()?.get(url.clone()).send().await?;
+        let r = builder.build()?.get(url.clone()).send().await?;
         if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             url = url.join(
                 r.headers()
@@ -82,12 +85,7 @@ async fn bytes(api: &Url, mut url: Url, limit: usize) -> Result<Vec<u8>> {
             r.status().is_success() && r.content_length().unwrap_or(0) <= limit as u64,
             "invalid image"
         );
-        let mut data = vec![];
-        while let Some(chunk) = r.chunk().await? {
-            ensure!(data.len() + chunk.len() <= limit, "image too large");
-            data.extend_from_slice(&chunk)
-        }
-        return Ok(data);
+        return clanker_core::bounded_body(r, limit).await;
     }
     bail!("too many redirects")
 }
@@ -113,11 +111,11 @@ pub fn estimated(a: &V, count: usize) -> Option<usize> {
         a["height"].as_u64().unwrap_or(0) as usize,
     ))
 }
-pub async fn image(api: &str, a: &V, count: usize) -> Result<(V, usize)> {
+pub async fn image(api: &str, a: &V, count: usize, private: bool) -> Result<(V, usize)> {
     let (url, limit) = candidate(a, count)?;
     let data = tokio::time::timeout(
         Duration::from_secs(20),
-        bytes(&Url::parse(api)?, url, limit),
+        bytes(&Url::parse(api)?, url, limit, private),
     )
     .await??;
     clanker_core::image::block(data)
@@ -135,18 +133,29 @@ mod tests {
             "https://u@fluxer.app",
             "https://127.0.0.1",
         ] {
-            assert!(!allowed(&api, &Url::parse(s).unwrap()))
+            assert!(!allowed(&api, &Url::parse(s).unwrap(), false))
         }
         assert!(allowed(
             &api,
-            &Url::parse("https://media.fluxerusercontent.com").unwrap()
+            &Url::parse("https://media.fluxerusercontent.com").unwrap(),
+            false
         ));
+        let local = Url::parse("http://127.0.0.1:7777/").unwrap();
+        assert!(!allowed(&local, &local, false));
+        assert!(allowed(&local, &local, true));
+        assert!(public("2606:4700::1111".parse().unwrap()));
         for ip in [
             "127.0.0.1",
             "169.254.169.254",
             "100.64.0.1",
             "::ffff:10.0.0.1",
             "fd00::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "3fff::1",
+            "ff00::1",
+            "fe80::1",
+            "2002::1",
             "::1",
         ] {
             assert!(!public(ip.parse().unwrap()))

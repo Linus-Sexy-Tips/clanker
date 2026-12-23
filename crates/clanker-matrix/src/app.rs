@@ -35,12 +35,18 @@ use tokio::{
     time::{Instant, sleep},
 };
 
+type Workers = HashMap<matrix_sdk::ruma::OwnedRoomId, (mpsc::Sender<Job>, Instant)>;
 pub struct App {
     pub engine: Engine,
     pub config: Matrix,
     pub client: Client,
     pub db: Mutex<State>,
     pub sends: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+}
+pub async fn encrypted(room: &Room) -> Result<bool> {
+    let state = room.latest_encryption_state().await?;
+    ensure!(!state.is_unknown(), "unknown encryption state");
+    Ok(state.is_encrypted())
 }
 pub fn pair(active: &[&str], bot: &str, user: &str) -> bool {
     user != bot && active.len() == 2 && active.contains(&bot) && active.contains(&user)
@@ -91,19 +97,38 @@ impl App {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .peer(room.room_id().as_str())?;
-        if let Some(p) = peer {
+        if let Some(ref p) = peer {
             if p != user {
                 return Ok(false);
             }
-        } else if !room.is_direct().await? {
-            return Ok(false);
+        } else {
+            let targets = room.direct_targets();
+            if targets.len() != 1
+                || !targets
+                    .iter()
+                    .any(|id| id.as_user_id().is_some_and(|u| u.as_str() == user))
+            {
+                return Ok(false);
+            }
         }
         let members = room.members(RoomMemberships::ACTIVE).await?;
         let ids = members
             .iter()
             .map(|m| m.user_id().as_str())
             .collect::<Vec<_>>();
-        Ok(pair(&ids, &self.config.user_id, user))
+        if !pair(&ids, &self.config.user_id, user)
+            || members
+                .iter()
+                .any(|m| *m.membership() != MembershipState::Join)
+        {
+            return Ok(false);
+        }
+        Ok(peer.is_some()
+            || self
+                .db
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .bind_peer(room.room_id().as_str(), user)?)
     }
     pub async fn allowed(&self, room: &Room, user: &str, dm: bool) -> Result<bool> {
         let c = &self.engine.settings.config;
@@ -120,18 +145,18 @@ impl App {
         {
             return Ok(false);
         }
+        let configured = self.config.rooms.get(id);
         if dm {
-            return Ok((c.dms.enabled || user == c.owner_id)
-                && p.allowed(c, user, None, &[])
-                && self.direct(room, user).await?);
-        }
-        let Some(r) = self.config.rooms.get(id) else {
+            if !(c.dms.enabled || user == c.owner_id)
+                || !p.allowed(c, user, None, &[])
+                || !self.direct(room, user).await?
+            {
+                return Ok(false);
+            }
+        } else if configured.is_none() || !p.allowed(c, user, Some(id), &[]) {
             return Ok(false);
-        };
-        if !p.allowed(c, user, Some(id), &[]) {
-            return Ok(false);
         }
-        if let Some(min) = r.min_power_level {
+        if let Some(min) = configured.and_then(|r| r.min_power_level) {
             // Ruma applies the room version's rules to the create event sender
             // and additional_creators before looking up finite power levels.
             return Ok(power(room.power_levels().await?.for_user(&uid), min));
@@ -213,17 +238,31 @@ impl App {
         if p.allowed(c, user, None, &[]) && self.allowed(room, user, true).await? {
             return Ok(Some(true));
         }
+        if self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peer(room.room_id().as_str())?
+            .is_some()
+        {
+            return Ok(None);
+        }
         if self.allowed(room, user, false).await? {
             return Ok(Some(false));
         }
         Ok(None)
     }
-    async fn recover(
+    pub(crate) async fn recover(
         self: &Arc<Self>,
         room: &Room,
         mut msg: Message,
         boundary: i64,
     ) -> Result<Option<Job>> {
+        let generation = self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation(room.room_id().as_str())?;
         let sender = msg.sender().to_owned();
         // Edits can arrive while we wait for the decryption key.
         let read_at = msg.read_at;
@@ -244,7 +283,8 @@ impl App {
             return Ok(None);
         }
         msg.read_at = read_at;
-        self.prepare(room, msg, boundary).await
+        let result = self.prepare(room, msg, boundary).await?;
+        Ok(result.filter(|job| job.reply.generation == generation))
     }
     pub(crate) async fn prepare(
         self: &Arc<Self>,
@@ -253,8 +293,17 @@ impl App {
         boundary: i64,
     ) -> Result<Option<Job>> {
         let id = room.room_id().as_str();
+        let generation = self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation(id)?;
         let m = &self.config;
-        if msg.sender() == m.user_id || msg.time() < boundary || !msg.regular() {
+        if msg.sender() == m.user_id
+            || msg.time() < boundary
+            || msg.time() > now() + 300_000
+            || !msg.regular()
+        {
             return Ok(None);
         }
         let user = msg.sender().to_owned();
@@ -318,8 +367,11 @@ impl App {
         let privileged = command
             .as_ref()
             .is_some_and(|cmd| !matches!(cmd,Command::Basic(k) if k=="usage"||k=="help"));
-        let trusted = msg.trust.allows(privileged, m.e2ee.strict_verification)
-            && !(msg.trust == Trust::Plain && room.encryption_state().is_encrypted());
+        let trusted = msg.trust.permits(
+            privileged,
+            m.e2ee.strict_verification,
+            encrypted(room).await?,
+        );
         if !self
             .db
             .lock()
@@ -328,13 +380,19 @@ impl App {
         {
             return Ok(None);
         }
-        let reply = Reply::new(self.clone(), room.clone(), msg, dm, boundary);
+        let mut reply = Reply::new(self.clone(), room.clone(), msg, dm, boundary);
+        if generation != reply.generation {
+            return Ok(None);
+        }
+        reply.privileged = privileged && trusted;
         if command.is_some() {
             self.engine.notice(reply.msg.id().into())
         }
         let batch = known && command.is_none();
         Ok(Some(Job {
             trusted,
+            _permit: None,
+            _worker: None,
             reply,
             turn: Turn {
                 user,
@@ -347,9 +405,10 @@ impl App {
         }))
     }
     async fn execute(&self, job: Job) -> Result<()> {
-        if !self
-            .allowed(&job.reply.room, &job.turn.user, job.reply.dm)
-            .await?
+        if !job.reply.current()?
+            || !self
+                .allowed(&job.reply.room, &job.turn.user, job.reply.dm)
+                .await?
         {
             return Ok(());
         }
@@ -442,10 +501,25 @@ impl App {
         history.reverse();
         history
     }
-    fn queue(self: &Arc<Self>, tasks: &mut JoinSet<()>) -> mpsc::Sender<Job> {
-        let (tx, rx) = mpsc::channel(64);
-        tasks.spawn(self.clone().worker(rx));
-        tx
+    pub(crate) fn queue(
+        self: &Arc<Self>,
+        workers: &mut Workers,
+        id: &matrix_sdk::ruma::RoomId,
+        tasks: &mut JoinSet<()>,
+    ) -> Option<mpsc::Sender<Job>> {
+        if workers.get(id).is_some_and(|(tx, _)| tx.is_closed()) {
+            workers.remove(id);
+        }
+        if workers.len() >= 256 && !workers.contains_key(id) {
+            return None;
+        }
+        let (tx, last) = workers.entry(id.to_owned()).or_insert_with(|| {
+            let (tx, rx) = mpsc::channel(64);
+            tasks.spawn(self.clone().worker(rx));
+            (tx, Instant::now())
+        });
+        *last = Instant::now();
+        Some(tx.clone())
     }
     pub async fn run(self: Arc<Self>, tasks: &mut JoinSet<()>) -> Result<()> {
         let mut token = self
@@ -453,13 +527,30 @@ impl App {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .token()?;
-        let mut workers = HashMap::new();
+        let mut workers = Workers::new();
+        let queue_slots = Arc::new(Semaphore::new(256));
+        let immediate = Arc::new(Semaphore::new(32));
+        let invites = Arc::new(Semaphore::new(16));
         let mut first = true;
         let waits = Arc::new(Semaphore::new(16));
         let mut filter = FilterDefinition::default();
         filter.room.timeline.limit = Some(100u32.into());
         loop {
-            while tasks.try_join_next().is_some() {}
+            while let Some(done) = tasks.try_join_next() {
+                if done.is_err() {
+                    tracing::error!("Matrix worker failed");
+                }
+            }
+            workers.retain(|_, (tx, last)| {
+                !tx.is_closed()
+                    && (last.elapsed().as_secs() < 300
+                        || tx.capacity() != tx.max_capacity()
+                        || tx.strong_count() > 1)
+            });
+            self.sends
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|_, lock| Arc::strong_count(lock) > 1);
             let since = now();
             let opts = SyncSettings::default()
                 .filter(filter.clone().into())
@@ -497,9 +588,12 @@ impl App {
                     .remove(id.as_str());
             }
             for room in self.client.invited_rooms() {
-                if self.engine.due(format!("invite:{}", room.room_id()), 60) {
+                if let Ok(permit) = invites.clone().try_acquire_owned()
+                    && self.engine.due(format!("invite:{}", room.room_id()), 60)
+                {
                     let app = self.clone();
                     tasks.spawn(async move {
+                        let _permit = permit;
                         if app.invite(room).await.is_err() {
                             tracing::warn!("invite processing failed")
                         }
@@ -544,6 +638,9 @@ impl App {
                     let Ok(msg) = Message::read(event) else {
                         continue;
                     };
+                    if msg.time() > now() + 300_000 || msg.trust == Trust::Rejected {
+                        continue;
+                    }
                     if let Some(key) = msg.invalidation(&self.config.user_id) {
                         self.engine
                             .replay
@@ -583,6 +680,11 @@ impl App {
                         && (self.config.rooms.contains_key(id.as_str())
                             || !room.is_direct().await?);
                     if encrypted || strict || parent_lookup {
+                        let generation = self
+                            .db
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .generation(id.as_str())?;
                         let Ok(Some(dm)) = self.access(room, msg.sender()).await else {
                             continue;
                         };
@@ -597,6 +699,9 @@ impl App {
                                 tasks.spawn(async move {
                                     let _permit = permit;
                                     let reply = Reply::new(app, room, msg, dm, boundary);
+                                    if generation != reply.generation {
+                                        return;
+                                    }
                                     let _ = reply
                                         .finish("This room requires a cross-signed device.", true)
                                         .await;
@@ -604,10 +709,10 @@ impl App {
                             }
                             continue;
                         }
-                        let tx = workers
-                            .entry(id.to_owned())
-                            .or_insert_with(|| self.queue(tasks))
-                            .clone();
+                        let Some(tx) = self.queue(&mut workers, id, tasks) else {
+                            continue;
+                        };
+                        let slots = queue_slots.clone();
                         tasks.spawn(async move {
                             let _permit = permit;
                             let result = if encrypted {
@@ -616,10 +721,11 @@ impl App {
                                 app.prepare(&room, msg, boundary).await
                             };
                             match result {
+                                Ok(Some(job)) if job.reply.generation != generation => {}
                                 Ok(Some(job)) if job.immediate() => {
                                     let _ = app.execute(job).await;
                                 }
-                                Ok(Some(job)) => enqueue(&tx, job),
+                                Ok(Some(job)) => enqueue(&tx, job, &slots),
                                 Ok(None) => {}
                                 Err(_) => {
                                     tracing::warn!(kind = "event_lookup", "event lookup failed")
@@ -630,19 +736,22 @@ impl App {
                     }
                     match self.prepare(room, msg, boundary).await {
                         Ok(Some(job)) if job.immediate() => {
+                            let Ok(permit) = immediate.clone().try_acquire_owned() else {
+                                continue;
+                            };
                             let app = self.clone();
                             tasks.spawn(async move {
+                                let _permit = permit;
                                 if app.execute(job).await.is_err() {
                                     tracing::warn!(kind = "command", "Matrix command failed");
                                 }
                             });
                         }
-                        Ok(Some(job)) => enqueue(
-                            workers
-                                .entry(id.to_owned())
-                                .or_insert_with(|| self.queue(tasks)),
-                            job,
-                        ),
+                        Ok(Some(job)) => {
+                            if let Some(tx) = self.queue(&mut workers, id, tasks) {
+                                enqueue(&tx, job, &queue_slots)
+                            }
+                        }
                         Ok(None) => {}
                         Err(_) => tracing::warn!(kind = "prepare", "Matrix event rejected"),
                     }
@@ -657,14 +766,24 @@ impl App {
         }
     }
 }
-fn enqueue(tx: &mpsc::Sender<Job>, job: Job) {
+fn enqueue(tx: &mpsc::Sender<Job>, mut job: Job, slots: &Arc<Semaphore>) {
+    let Ok(permit) = slots.clone().try_acquire_owned() else {
+        tracing::warn!("Matrix job limit reached");
+        return;
+    };
+    job._permit = Some(permit);
+    // Keep the worker live while this job is executing, even if its queue
+    // is empty and the turn runs longer than the idle timeout.
+    job._worker = Some(tx.clone());
     if tx.try_send(job).is_err() {
         tracing::warn!(kind = "overload", "Matrix room queue full");
     }
 }
 pub(crate) struct Job {
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _worker: Option<mpsc::Sender<Job>>,
     trusted: bool,
-    reply: Reply,
+    pub(crate) reply: Reply,
     turn: Turn,
 }
 

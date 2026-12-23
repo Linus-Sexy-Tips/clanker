@@ -139,3 +139,50 @@ fn startup_reports_only_safe_context_and_io_kind() {
     assert_eq!(startup_report(&sdk)["reason"], "Matrix verification failed");
     assert!(!startup_report(&sdk).to_string().contains("secret value"));
 }
+
+pub async fn bounded_body(mut r: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    ensure!(
+        r.content_length().is_none_or(|n| n <= limit as u64),
+        "response too large"
+    );
+    let mut data = Vec::new();
+    while let Some(chunk) = r.chunk().await? {
+        ensure!(
+            data.len()
+                .checked_add(chunk.len())
+                .is_some_and(|n| n <= limit),
+            "response too large"
+        );
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+pub fn escape_message(s: &str) -> String {
+    static TAG: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)</(\s*message\b)").unwrap());
+    TAG.replace_all(s, r"<\/$1").into_owned()
+}
+
+pub fn private_umask() {
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+}
+pub fn private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+pub fn private_file(path: &std::path::Path, create: bool) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let f = fs::File::options()
+        .mode(0o600)
+        .read(true)
+        .write(true)
+        .create(create)
+        .open(path)?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(f)
+}

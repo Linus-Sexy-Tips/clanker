@@ -127,6 +127,7 @@ pub fn execute(
 ) -> Result<Answer> {
     let c = &s.config;
     let p = db.policy(c)?;
+    anyhow::ensure!(!p.blocked.contains(user), "blocked user");
     let groups = if c.matrix { "rooms" } else { "communities" };
     let owner = user == c.owner_id;
     let operator = owner || p.admins.contains(user);

@@ -18,6 +18,7 @@ pub struct Config {
     #[serde(skip)]
     pub admins: Vec<String>,
     pub api_url: String,
+    pub allow_private_media: bool,
     pub gateway_url: Option<String>,
     pub timezone: String,
     pub data_dir: String,
@@ -43,6 +44,7 @@ impl Default for Config {
             owner_id: Default::default(),
             matrix: false,
             admins: vec![],
+            allow_private_media: false,
             api_url: "https://api.fluxer.app/v1".into(),
             gateway_url: Default::default(),
             timezone: "UTC".into(),
@@ -374,13 +376,15 @@ pub fn secret(name: &str) -> Result<String> {
         direct.is_none() || file.is_none(),
         "set only one of {name} and {name}_FILE"
     );
-    let s = match file {
+    let mut s = match file {
         Some(path) => fs::read_to_string(path)
             .with_context(|| crate::Startup(format!("cannot read {name}_FILE")))?,
         None => direct.unwrap_or_default(),
     };
     ensure!(!s.trim().is_empty(), "missing {name}");
-    Ok(s.trim().into())
+    s.truncate(s.trim_end().len());
+    s.drain(..s.len() - s.trim_start().len());
+    Ok(s)
 }
 pub struct Settings {
     pub config: Config,
@@ -398,6 +402,7 @@ pub struct Tier {
     pub searches: usize,
     pub fetches: usize,
     pub chain: usize,
+    pub max_request_tokens: usize,
     pub system: String,
     pub fingerprint: String,
 }
@@ -415,26 +420,34 @@ pub fn table(text: &str) -> Result<toml::Table> {
 pub fn decode<T: serde::de::DeserializeOwned>(value: toml::Value, prefix: &str) -> Result<T> {
     use serde::de::IntoDeserializer;
     serde_path_to_error::deserialize(value.into_deserializer()).map_err(|e| {
-        let path = e.path().to_string();
-        let message = e.inner().message();
-        let mut key = format!("{prefix}{}", path.trim_matches('.'));
-        for reason in ["missing field", "unknown field"] {
-            if message.starts_with(reason)
-                && let Some(field) = message.split('\x60').nth(1)
-            {
-                if !key.ends_with(field) {
-                    if !key.is_empty() && !key.ends_with('.') {
-                        key.push('.');
+        // Unknown field names and map keys may themselves contain secrets.
+        let unknown = e.inner().message().starts_with("unknown field");
+        let mut path = String::new();
+        let segments = e.path().iter();
+        let count = segments.len().saturating_sub(usize::from(unknown));
+        for seg in segments.take(count) {
+            use serde_path_to_error::Segment;
+            match seg {
+                Segment::Map { key } => {
+                    if !path.is_empty() {
+                        path.push('.');
                     }
-                    key += field;
+                    path.push_str(key);
+                    if matches!(key.as_str(), "prices" | "rooms" | "guilds") {
+                        break;
+                    }
                 }
-                return anyhow::anyhow!("{key}: {reason}");
+                Segment::Seq { index } => path.push_str(&format!("[{index}]")),
+                _ => break,
             }
         }
-        let expected = message
-            .split_once("expected ")
-            .map_or("a valid value", |(_, v)| v);
-        anyhow::anyhow!("{key}: expected {expected}")
+        let reason = if unknown {
+            "unknown field"
+        } else {
+            "invalid or missing value"
+        };
+        let field = format!("{prefix}{path}");
+        anyhow::anyhow!("{}: {reason}", field.trim_end_matches('.'))
     })
 }
 impl Settings {
@@ -454,10 +467,10 @@ impl Settings {
         let prefix = if c.matrix { "matrix." } else { "" };
         for (key, g) in &c.guilds {
             let group = if c.matrix { "matrix.rooms" } else { "guilds" };
-            ensure!(group_id(key), "{group}.{key}: invalid ID");
+            ensure!(group_id(key), "{group}: invalid ID");
             for (field, values) in [("roles", &g.roles), ("channels", &g.channels)] {
                 for (i, v) in values.iter().enumerate() {
-                    ensure!(id(v), "{group}.{key}.{field}[{i}]: invalid ID");
+                    ensure!(id(v), "{group}.{field}[{i}]: invalid ID");
                 }
             }
         }
@@ -491,7 +504,12 @@ impl Settings {
             ),
         ] {
             ensure!(
-                Url::parse(raw).is_ok_and(|u| schemes.contains(&u.scheme())
+                Url::parse(raw).is_ok_and(|u| (u.scheme() == schemes[1]
+                    || u.scheme() == schemes[0]
+                        && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+                    && u.username().is_empty()
+                    && u.password().is_none()
+                    && !raw.contains('@')
                     && u.host().is_some()
                     && !raw.contains(['?', '#'])),
                 "{key}: expected {} or {} endpoint without query or fragment",
@@ -650,7 +668,7 @@ impl Settings {
                 {
                     ensure!(
                         n.is_finite() && n >= 0.,
-                        "prices.{k}{suffix}.{key}: expected finite nonnegative price"
+                        "prices{suffix}.{key}: expected finite nonnegative price"
                     );
                 }
                 Ok(())
@@ -668,7 +686,7 @@ impl Settings {
             if let Some(v) = &p.long_context {
                 ensure!(
                     v.threshold > 0,
-                    "prices.{k}.long_context.threshold: must be positive"
+                    "prices.long_context.threshold: must be positive"
                 );
                 validate(
                     ".long_context",
@@ -771,12 +789,12 @@ impl Settings {
             );
             ensure!(
                 provider != "anthropic" || crate::spend::prices(&c.prices, name).is_some(),
-                "{field}: missing prices.{name}"
+                "{field}: missing model prices"
             );
             ensure!(
                 name != "claude-haiku-5-5"
                     || c.prices.get(name).is_none_or(|r| r.long_context.is_some()),
-                "prices.{name}.long_context: required for Haiku"
+                "prices.long_context: required for Haiku"
             );
         }
         let base = if c.model.system_prompt_file.is_empty() {
@@ -885,6 +903,11 @@ impl Settings {
             effort,
             max_tokens,
             chain,
+            max_request_tokens: if pro {
+                p.max_request_tokens
+            } else {
+                c.context.max_request_tokens
+            },
             searches: if s.enabled { search } else { 0 },
             fetches: if f.enabled { fetch } else { 0 },
             system,

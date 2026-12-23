@@ -5,6 +5,7 @@ license.workspace = true
 edition.workspace = true
 
 [dependencies]
+zeroize = "1"
 anyhow.workspace = true
 async-trait.workspace = true
 regex.workspace = true

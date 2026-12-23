@@ -38,7 +38,7 @@ pub trait Platform: Sync {
     async fn finish(&self, text: &str, notice: bool) -> Result<Vec<String>>;
     async fn react(&self, emoji: &str);
     async fn dm(&self, user: &str, text: &str) -> Result<()>;
-    fn presence(&self, text: String);
+    async fn presence(&self, text: String);
     fn state(&self) -> String;
     fn customize(&self, _tier: &mut Tier) {}
 }
@@ -58,6 +58,7 @@ pub struct Engine {
     write_error: AtomicBool,
 }
 struct Account<'a> {
+    platform: Option<&'a dyn Platform>,
     engine: &'a Engine,
     turn: &'a Turn,
     tier: &'a Tier,
@@ -69,17 +70,14 @@ struct Account<'a> {
 impl Account<'_> {
     fn check(&self) -> Result<Option<&'static str>> {
         let s = &self.engine.settings;
-        spend::blocked(
-            &self
-                .engine
-                .store
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            &s.config,
-            &self.turn.user,
-            &day(&s.zone),
-            self.cap,
-        )
+        let mut db = self
+            .engine
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        db.flush()?;
+        self.engine.write_error.store(false, Relaxed);
+        spend::blocked(&db, &s.config, &self.turn.user, &day(&s.zone), self.cap)
     }
     fn alert(&self, text: String) {
         self.alerts
@@ -88,7 +86,12 @@ impl Account<'_> {
             .push(text)
     }
 }
+#[async_trait]
 impl Billing for Account<'_> {
+    async fn authorized(&self) -> bool {
+        let Some(p) = self.platform else { return true };
+        matches!(tokio::time::timeout_at(self.deadline,p.authorize(self.turn)).await,Ok(Ok(Some(roles))) if roles==self.turn.roles)
+    }
     fn deadline(&self) -> tokio::time::Instant {
         self.deadline
     }
@@ -237,6 +240,9 @@ impl Engine {
         if map.get(&key).is_some_and(|t| t.elapsed() < interval) {
             return false;
         }
+        if map.len() >= 16384 && !map.contains_key(&key) {
+            return false;
+        }
         map.insert(key, Instant::now());
         true
     }
@@ -272,10 +278,19 @@ impl Engine {
             .retain(|_, s| Arc::strong_count(s) > 1)
     }
     pub fn notice(&self, id: String) {
-        self.notices
+        let mut notices = self
+            .notices
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, Instant::now());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if notices.len() >= 16384
+            && let Some(old) = notices
+                .iter()
+                .min_by_key(|(_, t)| **t)
+                .map(|(id, _)| id.clone())
+        {
+            notices.remove(&old);
+        }
+        notices.insert(id, Instant::now());
     }
     pub async fn run(&self, p: &dyn Platform, mut r: Turn) -> Result<()> {
         let s = &self.settings;
@@ -288,7 +303,13 @@ impl Engine {
             }
             return Ok(());
         }
-        if let Some(cmd) = r.command {
+        if r.command.is_some() {
+            let Some(roles) = p.authorize(&r).await? else {
+                return Ok(());
+            };
+            let Some(cmd) = r.command.take() else {
+                return Ok(());
+            };
             let active = l.max_concurrent - self.slots.available_permits();
             let queued = l.max_queue + l.max_concurrent - self.capacity.available_permits();
             let status = format!(
@@ -304,12 +325,12 @@ impl Engine {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
                 user,
-                &r.roles,
+                &roles,
                 cmd,
                 &status,
             )?;
             if let Some(v) = a.presence {
-                p.presence(v)
+                p.presence(v).await
             }
             if a.audit {
                 let _ = p
@@ -374,6 +395,7 @@ impl Engine {
         p.customize(&mut t);
         let cap = spend::daily(c, user, &r.roles, pro);
         let account = Account {
+            platform: Some(p),
             engine: self,
             turn: &r,
             tier: &t,
@@ -477,6 +499,7 @@ impl Engine {
                 let _ = p.finish("Sorry, something went wrong while I was answering. Please try again in a few minutes.", true).await;
                 return Err(error);
             }
+            Ok((Outcome::AccessChanged, _)) => return Ok(()),
             Ok((Outcome::Notice(text), _)) => {
                 self.failed.store(0, Relaxed);
                 p.finish(&text, true).await?;
@@ -540,6 +563,7 @@ mod tests {
             let t = engine.settings.tier(false, None);
             let turn = turn();
             let bill = Account {
+                platform: None,
                 engine: &engine,
                 turn: &turn,
                 tier: &t,
@@ -595,6 +619,7 @@ mod tests {
         let tier = engine.settings.tier(false, None);
         let turn = turn();
         let bill = Account {
+            platform: None,
             engine: &engine,
             turn: &turn,
             tier: &tier,

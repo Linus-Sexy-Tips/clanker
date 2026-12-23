@@ -4,7 +4,7 @@ WORKDIR /src
 RUN cargo install cargo-auditable --version 0.7.8 --locked
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo auditable build --locked --release --bin clanker && mkdir -p /out/data
+RUN cargo auditable build --locked --release --bin clanker && mkdir -p /out/data && chmod 0700 /out/data
 
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 LABEL org.opencontainers.image.source="https://github.com/Linus-Sexy-Tips/clanker" \

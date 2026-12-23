@@ -40,12 +40,25 @@ async fn run(args: &[String]) -> Result<()> {
     )
     .map_err(clanker_core::configuration)?;
     let data = Path::new(&s.config.data_dir);
+    if data.is_dir() {
+        clanker_core::private_dir(data)?;
+    }
+    let ledger = data.join("clanker.db");
+    let open_ledger = || -> Result<Store> {
+        let store =
+            Store::open(&ledger).context(Startup("cannot open ledger in data directory".into()))?;
+        store.check_owner(&s.config)?;
+        Ok(store)
+    };
+    let existing = ledger.is_file().then(open_ledger).transpose()?;
     let (client, db) = identity::open(&m, &data.join("matrix"), mode == "init").await?;
     if mode == "init" {
         return Ok(());
     }
-    let store = Store::open(data.join("clanker.db"))
-        .context(Startup("cannot open ledger in data directory".into()))?;
+    let store = match existing {
+        Some(store) => store,
+        None => open_ledger()?,
+    };
     if mode == "verify" {
         let target = args.get(1).unwrap_or(&m.owner);
         let p = store.policy(&s.config)?;
@@ -80,8 +93,12 @@ async fn run(args: &[String]) -> Result<()> {
     .await;
     Ok(())
 }
+fn main() -> ExitCode {
+    clanker_core::private_umask();
+    runtime()
+}
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn runtime() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args == ["--healthcheck"] {
         return if clanker_core::healthcheck().is_ok() {

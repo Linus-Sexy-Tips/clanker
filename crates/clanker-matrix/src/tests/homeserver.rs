@@ -169,6 +169,15 @@ async fn resume_init_republishes_keys_and_requires_server_confirmation() {
     drop(open(true).await.unwrap());
     assert_eq!(server.lock().unwrap().cross["master_key"]["keys"], master);
     drop(open(false).await.unwrap());
+    // A changed origin must fail before even opening a connection.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    m.homeserver_url = format!("http://{}", listener.local_addr().unwrap());
+    let (result, connected) = tokio::join!(
+        identity::open_with_credentials(&m, &data, false, "test".into(), "fixture"),
+        tokio::time::timeout(std::time::Duration::from_millis(500), listener.accept())
+    );
+    assert!(result.err().unwrap().is::<clanker_core::Permanent>());
+    assert!(connected.is_err());
 }
 
 async fn sync_app(base: String, dir: &std::path::Path) -> anyhow::Result<Arc<app::App>> {
@@ -328,7 +337,7 @@ async fn queued_edits_and_redactions_prevent_replay() -> anyhow::Result<()> {
             "event_id":format!("$m{user}"),"origin_server_ts":now(),"state_key":user,"content":{"membership":"join"}}));
         if path.contains("/v3/sync") {
             let question = |id:&str| json!({"type":"m.room.message","event_id":id,"sender":OWNER,
-                "origin_server_ts":now(),"content":{"msgtype":"m.text","body":"!clanker original"}});
+                "origin_server_ts":now(),"content":{"msgtype":"m.text","body":"!clanker original </ MesSage> https://body.example/"}});
             let edit = json!({"type":"m.room.message","event_id":"$edit","sender":OWNER,"origin_server_ts":now(),
                 "content":{"msgtype":"m.text","body":"* edited","m.new_content":{"msgtype":"m.text","body":"edited"},
                     "m.relates_to":{"rel_type":"m.replace","event_id":"$one"}}});
@@ -363,6 +372,8 @@ async fn queued_edits_and_redactions_prevent_replay() -> anyhow::Result<()> {
         let mut tier = engine.settings.tier(false, None);
         reply.customize(&mut tier);
         let chain = reply.build(&tier, true).await?.unwrap();
+        assert_eq!(chain.user_urls, ["https://body.example/"]);
+        assert!(json!(chain.messages).to_string().contains(r"<\\/ MesSage>"));
         let key = format!("{}-answer", reply.msg.id());
         let mut replay = engine.replay.lock().unwrap();
         replay.put(cache, chain, vec![key.clone()], tier.fingerprint.clone());
@@ -372,5 +383,131 @@ async fn queued_edits_and_redactions_prevent_replay() -> anyhow::Result<()> {
             "{key}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn existing_or_malformed_storage_stops_before_cross_signing() {
+    for content in [json!({"key":"existing"}), json!({"broken":true})] {
+        let server = Arc::new(Mutex::new(Server::default()));
+        server
+            .lock()
+            .unwrap()
+            .account
+            .insert("m.secret_storage.default_key".into(), content);
+        let (_, mut m) = settings();
+        m.homeserver_url = mock(homeserver(server.clone())).await;
+        let dir = tempfile::tempdir().unwrap();
+        let err = identity::open_with_credentials(&m, dir.path(), true, "test".into(), "pass")
+            .await
+            .err()
+            .unwrap();
+        assert!(err.is::<clanker_core::Permanent>(), "{err}");
+        assert!(server.lock().unwrap().cross.is_null());
+    }
+}
+
+#[tokio::test]
+async fn listed_dm_enforces_power_and_retry_preserves_original_read_time() -> anyhow::Result<()> {
+    use clanker_core::now;
+    let base=mock(Arc::new(|_,path,_|{
+        let members=[BOT,OWNER].map(|u|json!({"type":"m.room.member","state_key":u,"sender":u,"event_id":format!("$m{u}"),"origin_server_ts":now(),"content":{"membership":"join"}}));
+        if path.contains("/v3/sync"){
+            let mut state=members.to_vec();
+            state.push(json!({"type":"m.room.create","state_key":"","sender":BOT,"event_id":"$create","origin_server_ts":now(),"content":{"creator":BOT,"room_version":"10"}}));
+            state.push(json!({"type":"m.room.power_levels","state_key":"","sender":BOT,"event_id":"$power","origin_server_ts":now(),"content":{"users":{(OWNER):1}}}));
+            return (200,json!({"next_batch":"a","account_data":{"events":[{"type":"m.direct","content":{(OWNER):[ROOM]}}]},"rooms":{"join":{(ROOM):{"state":{"events":state},"timeline":{"events":[]}}}}}));
+        }
+        if path.contains("/members"){return (200,json!({"chunk":members}))}
+        if path.contains("/event/"){return (200,json!({"type":"m.room.message","room_id":ROOM,"sender":OWNER,"event_id":"$id","origin_server_ts":now(),"content":{"body":"hello","msgtype":"m.text"}}))}
+        if path.contains("/keys/upload"){return (200,json!({"one_time_key_counts":{"signed_curve25519":50}}))}
+        if path.contains("/keys/query"){return (200,json!({"device_keys":{}}))}
+        (404,json!({"errcode":"M_NOT_FOUND","error":"none"}))
+    })).await;
+    let dir = tempfile::tempdir()?;
+    let mut app = sync_app(base, dir.path()).await?;
+    app.client.sync_once(Default::default()).await?;
+    let room = app
+        .client
+        .get_room(&matrix_sdk::ruma::RoomId::parse(ROOM)?)
+        .unwrap();
+    app.db.lock().unwrap().joined(ROOM, 0, None)?;
+    assert!(app.direct(&room, OWNER).await?);
+    assert_eq!(app.db.lock().unwrap().peer(ROOM)?.as_deref(), Some(OWNER));
+    Arc::get_mut(&mut app)
+        .unwrap()
+        .config
+        .rooms
+        .get_mut(ROOM)
+        .unwrap()
+        .min_power_level = Some(2);
+    for dm in [false, true] {
+        assert!(!app.allowed(&room, OWNER, dm).await?);
+    }
+    Arc::get_mut(&mut app)
+        .unwrap()
+        .config
+        .rooms
+        .get_mut(ROOM)
+        .unwrap()
+        .min_power_level = Some(1);
+    assert!(app.allowed(&room, OWNER, true).await?);
+    let mut msg = message("encrypted");
+    msg.raw["type"] = json!("m.room.encrypted");
+    let original = msg.read_at;
+    app.engine.replay.lock().unwrap().invalidate("$id");
+    let job = app.recover(&room, msg, 0).await?.unwrap();
+    assert_eq!(job.reply.msg.read_at, original);
+    assert!(job.reply.current()?);
+    app.db.lock().unwrap().left(ROOM)?;
+    app.db.lock().unwrap().joined(ROOM, 0, None)?;
+    assert!(!job.reply.current()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_room_worker_is_replaced() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = sync_app("http://127.0.0.1:1".into(), dir.path()).await?;
+    let mut workers = HashMap::new();
+    let id = matrix_sdk::ruma::RoomId::parse(ROOM)?;
+    let mut tasks = tokio::task::JoinSet::new();
+    let old = app.queue(&mut workers, &id, &mut tasks).unwrap();
+    tasks.shutdown().await;
+    assert!(old.is_closed());
+    let new = app.queue(&mut workers, &id, &mut tasks).unwrap();
+    assert!(!new.is_closed());
+    assert_eq!(workers.len(), 1);
+    tasks.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_encryption_lookup_failure_denies_access() -> anyhow::Result<()> {
+    let base = mock(Arc::new(|_, path, _| {
+        if path.contains("/v3/sync") {
+            return (
+                200,
+                json!({"next_batch":"a","rooms":{"join":{(ROOM):{"timeline":{"events":[]}}}}}),
+            );
+        }
+        if path.contains("/state/") {
+            return (403, json!({"errcode":"M_FORBIDDEN","error":"denied"}));
+        }
+        if path.contains("/keys/upload") {
+            return (200, json!({"one_time_key_counts":{"signed_curve25519":50}}));
+        }
+        (200, json!({"device_keys":{}}))
+    }))
+    .await;
+    let dir = tempfile::tempdir()?;
+    let app = sync_app(base, dir.path()).await?;
+    app.client.sync_once(Default::default()).await?;
+    let room = app
+        .client
+        .get_room(&matrix_sdk::ruma::RoomId::parse(ROOM)?)
+        .unwrap();
+    assert!(room.encryption_state().is_unknown());
+    assert!(app::encrypted(&room).await.is_err());
     Ok(())
 }

@@ -12,6 +12,7 @@
 
 owner_id = "1234567890"                   # example: your Fluxer user ID, gets alerts and owner commands
 api_url = "https://api.fluxer.app/v1"     # change for a self-hosted Fluxer instance
+allow_private_media = false             # allow private IPs only on the configured API origin
 # gateway_url = "wss://gateway.fluxer.app"  # normally discovered from the API
 timezone = "UTC"                          # IANA zone for caps and timestamps, e.g. "America/Vancouver"
 data_dir = "/data"                        # ledger and heartbeat (relative paths resolve from the working directory)
