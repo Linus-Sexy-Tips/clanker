@@ -38,7 +38,7 @@ leave_unlisted = true
 enabled = true                           # owner can always DM
 
 [model]
-provider = "anthropic"                    # "anthropic", "opencode-go", "opencode-zen", or "neuralwatt"
+provider = "anthropic"                    # "anthropic", "opencode-go", "opencode-zen", "neuralwatt", or "lyber"
 name = "claude-haiku-5-5"                 # required for non-Anthropic providers (e.g. "deepseek-v4.1-flash")
 effort = "medium"                         # low, medium, high, xhigh, or max
 max_tokens = 8000                         # includes thinking

@@ -107,7 +107,7 @@ fn chat_messages(system: &str, messages: &[V]) -> Vec<V> {
     out
 }
 pub fn body(c: &Config, t: &Tier, messages: &[V], checkpoint: usize) -> V {
-    let nw = t.provider == "neuralwatt";
+    let nw = matches!(t.provider.as_str(), "neuralwatt" | "lyber");
     let tools = definitions(c, t, nw);
     let mut b = json!({"model":t.model,"max_tokens":t.max_tokens,"stream":true});
     if !tools.is_empty() {

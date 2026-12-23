@@ -153,6 +153,65 @@ data: [DONE]
     );
 }
 #[tokio::test]
+async fn lyber_chat_completions_reasoning_and_prices() {
+    let mut s = settings();
+    s.config.prices.insert(
+        "deepseek-v4.1-flash-1214-abliterated".into(),
+        crate::config::Prices {
+            input: 0.30,
+            output: 1.20,
+            cache_write_5m: 0.30,
+            cache_write_1h: 0.30,
+            cache_read: 0.02,
+            long_context: None,
+        },
+    );
+    let mut t = s.tier(false, None);
+    t.provider = "lyber".into();
+    t.model = "deepseek-v4.1-flash-1214-abliterated".into();
+    let (url, job) = http::serve(vec![(
+        200,
+        r#"data: {"choices":[{"delta":{"reasoning":"plan"},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{"content":"ok"},"finish_reason":null}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":300,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":200,"created_cache_tokens":50}}}
+
+data: [DONE]
+
+"#
+        .into(),
+    )])
+    .await;
+    let mut ch = chain();
+    let db = Ledger::default();
+    let result = client(url, &t.provider)
+        .run(
+            &s.config,
+            &t,
+            &mut ch,
+            &db,
+            &watch::channel(Frame::default()).0,
+        )
+        .await;
+    assert!(matches!(result, Outcome::Answer(ref a, true) if a == "ok"));
+    let req = &job.await.unwrap()[0];
+    assert!(
+        req.starts_with("POST /v1/chat/completions ")
+            && req.contains("authorization: Bearer fake")
+            && !req.contains("x-nw-conversation-id")
+    );
+    assert_eq!(http::body(req)["stream_options"]["include_usage"], true);
+    // 50 fresh*0.30 + 50 write*0.30 + 200 read*0.02 + 50 output*1.20 = 15 + 15 + 4 + 60 = 94
+    assert_eq!(*db.0.lock().unwrap(), [Some(94)]);
+    assert_eq!(
+        body(&s.config, &t, &ch.messages, 0)["messages"][2]["reasoning_content"],
+        "plan"
+    );
+}
+#[tokio::test]
 async fn exa_tool_loop_preserves_search_and_cost() {
     let s = settings();
     let t = s.tier(false, None);

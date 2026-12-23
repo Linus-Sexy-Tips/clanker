@@ -95,6 +95,7 @@ impl Providers {
                 name.clone(),
                 secret(match name.as_str() {
                     "neuralwatt" => "NEURALWATT_API_KEY",
+                    "lyber" => "LYBER_API_KEY",
                     "anthropic" => "ANTHROPIC_API_KEY",
                     _ => "OPENCODE_API_KEY",
                 })?,
@@ -129,6 +130,7 @@ impl Providers {
             "anthropic" => "https://api.anthropic.com/v1/messages",
             "opencode-go" => "https://opencode.ai/inference/go/anthropic/v1/messages",
             "opencode-zen" => "https://opencode.ai/inference/anthropic/v1/messages",
+            "lyber" => "https://api.lyber.ai/v1/chat/completions",
             _ => "https://api.neuralwatt.com/v1/chat/completions",
         };
         let r = self
@@ -138,6 +140,9 @@ impl Providers {
             .json(body);
         if p == "neuralwatt" {
             return r.bearer_auth(key).header("X-NW-Conversation-ID", session);
+        }
+        if p == "lyber" {
+            return r.bearer_auth(key);
         }
         let r = r.header("anthropic-version", "2026-10-21");
         if p == "anthropic" {
@@ -162,7 +167,7 @@ impl Providers {
             }
         }
         let mut text = String::new();
-        let nw = t.provider == "neuralwatt";
+        let nw = matches!(t.provider.as_str(), "neuralwatt" | "lyber");
         let mut pauses = 0;
         let mut reusable = true;
         let checkpoint = if chain.replayed {

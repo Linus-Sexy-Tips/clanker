@@ -130,7 +130,7 @@ fn n(v: &V) -> i64 {
 impl Usage {
     pub fn parse(provider: &str, u: &V, prices: Option<Prices>) -> (Self, Option<i64>) {
         let mut a = Self::default();
-        if provider == "neuralwatt" {
+        if matches!(provider, "neuralwatt" | "lyber") {
             let p = n(&u["prompt_tokens"]);
             a.read = n(&u["prompt_tokens_details"]["cached_tokens"]).min(p);
             a.short = n(&u["prompt_tokens_details"]["created_cache_tokens"]).min(p - a.read);

@@ -430,6 +430,7 @@ fn token_rates_require_explicit_fallback() {
             "neuralwatt",
             json!({"prompt_tokens":1,"completion_tokens":2}),
         ),
+        ("lyber", json!({"prompt_tokens":1,"completion_tokens":2})),
     ] {
         assert_eq!(Usage::parse(provider, &usage, None).1, None);
         assert_eq!(Usage::parse(provider, &usage, rates.clone()).1, Some(22));

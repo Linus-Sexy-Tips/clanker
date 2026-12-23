@@ -760,7 +760,7 @@ impl Settings {
             ensure!(
                 matches!(
                     provider.as_str(),
-                    "anthropic" | "opencode-go" | "opencode-zen" | "neuralwatt"
+                    "anthropic" | "opencode-go" | "opencode-zen" | "neuralwatt" | "lyber"
                 ),
                 "{tier}.provider: unsupported provider"
             );

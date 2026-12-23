@@ -7,6 +7,7 @@
 #   ANTHROPIC_API_KEY    (when any active tier uses model.provider = "anthropic")
 #   OPENCODE_API_KEY     (when any active tier uses "opencode-go" or "opencode-zen")
 #   NEURALWATT_API_KEY   (when any active tier uses model.provider = "neuralwatt")
+#   LYBER_API_KEY        (when any active tier uses model.provider = "lyber")
 #   EXA_API_KEY          (when tools.provider = "exa" and web_search or web_fetch is enabled)
 # Each variable also accepts a *_FILE variant with the path of a file holding the value.
 
@@ -34,7 +35,7 @@ enabled = true                            # users allowed by ID can DM the bot (
 groups = true                             # answer mentions and replies in group DMs (false = leave them)
 
 [model]
-provider = "anthropic"                    # "anthropic", "opencode-go", "opencode-zen", or "neuralwatt"
+provider = "anthropic"                    # "anthropic", "opencode-go", "opencode-zen", "neuralwatt", or "lyber"
 name = "claude-haiku-5-5"                 # required for non-Anthropic providers (e.g. "deepseek-v4.1-flash")
 effort = "medium"                         # low, medium, high, xhigh, or max
 max_tokens = 8000                         # includes thinking

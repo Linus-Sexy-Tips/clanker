@@ -20,6 +20,7 @@ pub fn label(provider: &str) -> &str {
         "opencode-go" => "OpenCode Go",
         "opencode-zen" => "OpenCode Zen",
         "neuralwatt" => "Neuralwatt",
+        "lyber" => "Lyber.ai",
         "exa" => "Exa",
         other => other,
     }
