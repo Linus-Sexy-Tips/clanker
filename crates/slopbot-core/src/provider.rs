@@ -231,8 +231,15 @@ impl Providers {
                         }
                         continue;
                     }
-                    if status == 400 && turn == 0 && chain.replayed {
+                    if matches!(status, 400 | 413) && turn == 0 && chain.replayed {
                         return Outcome::Rebuild;
+                    }
+                    if status == 413 {
+                        return incomplete(
+                            &mut web,
+                            &text,
+                            "The request reached its context limit.",
+                        );
                     }
                     let detail = if let Some(r) = r {
                         timeout_at(deadline, crate::bounded_body(r, 64 * 1024))

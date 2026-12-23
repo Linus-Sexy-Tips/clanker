@@ -1091,3 +1091,52 @@ async fn blocking_a_text_only_author_evicts_all_their_replays() {
         assert_eq!(replay.get(cache, key, "fp").is_some(), key == "c");
     }
 }
+
+#[tokio::test]
+async fn payload_too_large_rebuilds_replay_and_keeps_paused_text() {
+    let s = settings();
+    let t = s.tier(false, None);
+    let (url, job) = http::serve(vec![(413, "{\"error\":\"too large\"}".into())]).await;
+    let mut replayed = chain();
+    replayed.replayed = true;
+    let out = client(url, "anthropic")
+        .run(
+            &s.config,
+            &t,
+            &mut replayed,
+            &Ledger::default(),
+            &watch::channel(Frame::default()).0,
+        )
+        .await;
+    assert!(matches!(out, Outcome::Rebuild));
+    assert_eq!(job.await.unwrap().len(), 1);
+
+    let (url, job) = http::serve(vec![
+        (
+            200,
+            events(
+                json!({"type":"text","text":"partial answer"}),
+                "pause_turn",
+                json!({"output_tokens":5}),
+            ),
+        ),
+        (413, "{\"error\":\"too large\"}".into()),
+    ])
+    .await;
+    let out = client(url, "anthropic")
+        .run(
+            &s.config,
+            &t,
+            &mut chain(),
+            &Ledger::default(),
+            &watch::channel(Frame::default()).0,
+        )
+        .await;
+    assert!(matches!(
+        out,
+        Outcome::Answer(ref body, false)
+            if body.contains("partial answer")
+                && body.contains("The request reached its context limit.")
+    ));
+    assert_eq!(job.await.unwrap().len(), 2);
+}
