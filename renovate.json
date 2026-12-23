@@ -55,7 +55,7 @@
 			"customType": "regex",
 			"managerFilePatterns": [
 				"/^\\.github/workflows/ci\\.yml$/",
-				"/^Containerfile(\\.matrix)?$/"
+				"/^Containerfile\\.(fluxer|matrix)$/"
 			],
 			"matchStrings": [
 				"cargo install (?<depName>cargo-audit(?:able)?) --version (?<currentValue>[0-9.]+)"
@@ -80,7 +80,7 @@
 	],
 	"dockerfile": {
 		"managerFilePatterns": [
-			"/^Containerfile(\\.matrix)?$/"
+			"/^Containerfile\\.(fluxer|matrix)$/"
 		]
 	}
 }

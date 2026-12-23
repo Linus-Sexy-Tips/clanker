@@ -3,7 +3,7 @@
 !Cargo.lock
 !LICENSE
 !crates/
-!crates/*/
-!crates/*/Cargo.toml
-!crates/*/src/
-!crates/*/src/**
+!crates/slopbot-*/
+!crates/slopbot-*/Cargo.toml
+!crates/slopbot-*/src/
+!crates/slopbot-*/src/**

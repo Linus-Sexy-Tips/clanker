@@ -20,7 +20,7 @@ jobs:
     strategy:
       matrix:
         arch: [amd64, arm64]
-        image: [clanker, clanker-matrix]
+        image: [slopbot-fluxer, slopbot-matrix]
     runs-on: ${{ matrix.arch == 'amd64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 90
     permissions:
@@ -53,7 +53,7 @@ jobs:
           labels: |
             org.opencontainers.image.version=${{ github.ref_name }}
             org.opencontainers.image.revision=${{ github.sha }}
-          file: ${{ matrix.image == 'clanker' && 'Containerfile' || 'Containerfile.matrix' }}
+          file: ${{ matrix.image == 'slopbot-fluxer' && 'Containerfile.fluxer' || 'Containerfile.matrix' }}
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=ghcr.io/linus-sexy-tips/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
@@ -80,7 +80,7 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
       - run: |
-          jq -e '[.packages[].externalRefs[]? | select(.referenceType=="purl") | .referenceLocator | select(startswith("pkg:cargo/"))] | (length > 50 and any(startswith("pkg:cargo/tokio@")) and any(startswith("pkg:cargo/clanker-core@")))' "${{ matrix.image }}-${{ matrix.arch }}.spdx.json"
+          jq -e '[.packages[].externalRefs[]? | select(.referenceType=="purl") | .referenceLocator | select(startswith("pkg:cargo/"))] | (length > 50 and any(startswith("pkg:cargo/tokio@")) and any(startswith("pkg:cargo/slopbot-core@")))' "${{ matrix.image }}-${{ matrix.arch }}.spdx.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ matrix.image }}-${{ matrix.arch }}
@@ -94,7 +94,7 @@ jobs:
     runs-on: ubuntu-24.04
     strategy:
       matrix:
-        image: [clanker, clanker-matrix]
+        image: [slopbot-fluxer, slopbot-matrix]
     permissions:
       contents: read
       packages: write
@@ -173,7 +173,7 @@ jobs:
           tag=$GITHUB_REF_NAME
           prerelease=false
           if [[ $tag == *-* ]]; then prerelease=true; fi
-          for name in clanker clanker-matrix; do
+          for name in slopbot-fluxer slopbot-matrix; do
             for arch in amd64 arm64; do test -s "$name-$arch.spdx.json"; done
             ref=$(cat "$name.digest")
             cat >>notes.md <<END

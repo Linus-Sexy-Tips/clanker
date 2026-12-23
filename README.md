@@ -1,17 +1,17 @@
-# Clanker
+# SlopBot
 
-Clanker answers questions on [Fluxer](https://fluxer.app) and Matrix. Each Rust binary runs independently and has its own config, secrets, access rules, and SQLite ledger.
+SlopBot answers questions on [Fluxer](https://fluxer.app) and Matrix. Each Rust binary runs independently and has its own config, secrets, access rules, and SQLite ledger.
 
 | Platform | Image | Example config |
 | --- | --- | --- |
-| Fluxer | ghcr.io/linus-sexy-tips/clanker | [clanker.example.toml](clanker.example.toml) |
-| Matrix | ghcr.io/linus-sexy-tips/clanker-matrix | [clanker-matrix.example.toml](clanker-matrix.example.toml) |
+| Fluxer | ghcr.io/linus-sexy-tips/slopbot-fluxer | [slopbot-fluxer.example.toml](slopbot-fluxer.example.toml) |
+| Matrix | ghcr.io/linus-sexy-tips/slopbot-matrix | [slopbot-matrix.example.toml](slopbot-matrix.example.toml) |
 
 See [deployment](docs/deploy.md) for signed images, Podman Quadlets, and Matrix device setup. Both images run on Linux amd64 and arm64.
 
 ## Usage
 
-Mention the bot, reply to its answer, or send a direct message. Matrix also accepts `!clanker` and follow-ups in threads Clanker starts. Use `help` for available commands and the source link. Use `usage` for spending totals.
+Mention the bot, reply to its answer, or send a direct message. Matrix also accepts `!slopbot` and follow-ups in threads SlopBot starts. Use `help` for available commands and the source link. Use `usage` for spending totals.
 
 Fluxer checks community, channel, role, and user IDs. Matrix checks exact room and user IDs. Matrix operator commands need an encrypted message from a verified device. A third participant or invitation ends direct-message access.
 
@@ -23,7 +23,7 @@ With `[limits]` enabled, each user has a daily cap and the instance has a monthl
 
 ## Privacy
 
-Matrix end-to-end encryption ends at Clanker. The configured model provider receives the selected reply chain or thread, including author labels, timestamps, and supported images. Web tools send queries and URLs to the search provider. Tell room members before inviting the bot.
+Matrix end-to-end encryption ends at SlopBot. The configured model provider receives the selected reply chain or thread, including author labels, timestamps, and supported images. Web tools send queries and URLs to the search provider. Tell room members before inviting the bot.
 
 The ledger contains IDs, costs, and administrative settings. Recent model turns stay in memory for a limited time. Matrix also stores device keys, room state, sync progress, and event IDs on disk. See [storage and access](docs/design.md).
 

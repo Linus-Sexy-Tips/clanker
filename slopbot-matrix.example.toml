@@ -1,0 +1,142 @@
+# SlopBot Matrix configuration. Copy to /config/slopbot.toml, or set SLOPBOT_CONFIG to its path.
+# Keep tokens and keys out of this file.
+# Set MATRIX_ACCESS_TOKEN_FILE and MATRIX_STORE_PASSPHRASE_FILE plus the
+# provider key files for the active tiers, as described in docs/deploy.md.
+timezone = "UTC"
+data_dir = "/data"
+source_url = "https://github.com/Linus-Sexy-Tips/slopbot"
+
+[matrix]
+homeserver_url = "https://matrix.example.org"
+user_id = "@slopbot:example.org"
+device_id = "SLOPBOT"
+owner = "@owner:example.org"
+admins = []                              # remove configured admins here
+command_prefix = "!slopbot"
+stream = true
+edit_interval_ms = 3000
+read_receipts = false
+
+[matrix.e2ee]
+key_backup = false                       # choose before init
+strict_verification = false              # require cross-signing for all chat and key sharing
+
+[matrix.access]
+users = []                               # exact MXIDs with direct access
+blocked_users = []                       # takes precedence over grants
+inviters = []                            # owner and admins can already invite
+leave_unlisted = true
+
+# Each room needs its own entry. Get the ID from the room settings.
+# [matrix.rooms."!opaqueid"]
+# everyone = false
+# min_power_level = 50                   # applies even to users with direct grants
+# prompt = "Use metric units."           # appended to the system prompt
+# model = "claude-sonnet-5-5"            # overrides both tiers on their respective providers
+
+[dms]
+enabled = true                           # owner can always DM
+
+[model]
+provider = "anthropic"                    # "anthropic", "opencode-go", "opencode-zen", or "neuralwatt"
+name = "claude-haiku-5-5"                 # required for non-Anthropic providers (e.g. "deepseek-v4.1-flash")
+effort = "medium"                         # low, medium, high, xhigh, or max
+max_tokens = 8000                         # includes thinking
+system_prompt_file = ""                   # empty = built-in prompt (relative paths resolve from this file)
+personality = ""                          # personality and style section (empty = built-in, `personality set` overrides)
+
+[tools]
+provider = "anthropic"                    # "anthropic" or "exa" (set "exa" for OpenCode or Neuralwatt with web tools)
+
+[tools.web_search]
+enabled = true
+max_uses = 3                              # searches per request (US$0.01 on Anthropic, about US$0.007 on Exa)
+allowed_domains = []                      # set this or blocked_domains, not both
+blocked_domains = []
+# [tools.web_search.user_location]        # optional: localizes results (Exa uses country only)
+# city = "Vancouver"
+# region = "British Columbia"
+# country = "CA"
+# timezone = "America/Vancouver"
+
+[tools.web_fetch]
+enabled = true
+max_uses = 3                              # pages per request (free on Anthropic, about US$0.001 on Exa)
+max_content_tokens = 10000                # token cap per page (Anthropic PDFs aren't capped)
+allowed_domains = []
+blocked_domains = []
+citations = true
+
+[context]
+max_messages = 50                         # longest reply chain, in messages
+max_chain_tokens = 50000                  # longest reply chain, in estimated tokens
+max_request_tokens = 100000               # largest prompt (chain and tool budgets must fit, checked at startup)
+max_images = 4                            # images sent from the chain, up to 5 MiB each (set 0 for text-only models)
+
+[cache]
+system_ttl = "1h"                         # "5m" or "1h": cache lifetime of the shared system prompt
+replay_ttl_seconds = 300                  # how long to keep exact API turns in memory after last use (0 = off)
+replay_max_mb = 64                        # memory cap for those turns
+
+[limits]
+# With caps off, SlopBot still records usage and enforces concurrency, cooldowns, and tool budgets.
+enabled = true                            # false disables spend caps and percentage alerts, keeping usage records
+user_daily_usd = 5.00                     # per user per day (0 blocks)
+monthly_usd = 100.00                      # all users together per month (0 blocks)
+notice = "reply"                          # limit notices: "reply" in the channel, or "dm"
+cooldown_seconds = 5                      # minimum time between a user's requests
+max_concurrent = 4                        # model requests at once
+max_queue = 8                             # requests waiting for a slot (more get a "busy" notice)
+
+# Higher daily caps for some users. The highest matching cap applies.
+# [[limits.overrides]]
+# user = "@member:example.org"
+# user_daily_usd = 10.00
+
+# Prices in USD per million tokens. Built in for claude-haiku-5-5, claude-sonnet-5-5, and claude-opus-5-5.
+# Required for unknown Anthropic models, optional for OpenCode Go, OpenCode Zen, and Neuralwatt (all report cost per call).
+# An entry here replaces the built-in one completely.
+# [prices."claude-some-model"]
+# input = 1.0
+# output = 5.0
+# cache_write_5m = 1.25
+# cache_write_1h = 2.0
+# cache_read = 0.1
+# Required when replacing Haiku 5.5, which charges more above 100,000 prompt tokens:
+# [prices."claude-some-model".long_context]
+# threshold = 100000
+# input = 0.5
+# output = 2.5
+# cache_write_5m = 0.625
+# cache_write_1h = 1.0
+# cache_read = 0.05
+
+# A second tier for some users: another model with bigger budgets, and its own daily cap.
+# Users listed here, or added with `pro add user`, get it.
+# Settings not listed here (domains, page size, images, monthly cap) are shared with everyone.
+[pro]
+enabled = false
+users = []                                # example: ["@member:example.org"]
+# provider = "anthropic"                  # optional: defaults to model.provider
+model = "claude-sonnet-5-5"               # required for non-Anthropic providers (e.g. "deepseek-v4.1-flash-ultra-fast")
+effort = "high"
+max_tokens = 16000                        # includes thinking
+web_search_max_uses = 10
+web_fetch_max_uses = 5
+max_chain_tokens = 100000
+max_request_tokens = 200000
+user_daily_usd = 10.00                    # per pro user per day (overrides above it still apply)
+
+[replies]
+thread_after_chars = 500                  # longer answers in a room move to a thread (0 = never)
+
+[presence]
+status = "online"                         # online, idle, dnd, or invisible
+custom_status = "Mention SlopBot to ask"      # up to 128 characters ("" for none)
+
+[log]
+level = "info"                            # debug, info, warn, or error
+
+[health]
+ping_url = ""                             # e.g. a Healthchecks.io URL, pinged every 5 min while connected
+heartbeat_file = ""                       # empty = <data_dir>/heartbeat (SLOPBOT_HEARTBEAT_FILE must match)

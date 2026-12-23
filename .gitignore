@@ -5,7 +5,8 @@ coverage/
 *.db-wal
 *.db-shm
 /data/
-clanker.toml
+slopbot.toml
+slopbot-fluxer.toml
+slopbot-matrix.toml
 .env
 /target/
-clanker-matrix.toml

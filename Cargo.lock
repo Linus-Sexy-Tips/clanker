@@ -412,81 +412,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clanker-core"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.22.1",
- "hex",
- "imagesize",
- "jiff",
- "percent-encoding",
- "regex",
- "reqwest",
- "rusqlite",
- "rust_decimal",
- "rustix",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "sha2 0.11.3",
- "tempfile",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
-name = "clanker-fluxer"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "clanker-core",
- "futures-util",
- "jiff",
- "percent-encoding",
- "regex",
- "reqwest",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "clanker-matrix"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "clanker-core",
- "jiff",
- "matrix-sdk",
- "matrix-sdk-crypto",
- "matrix-sdk-sqlite",
- "percent-encoding",
- "pulldown-cmark",
- "regex",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml",
- "tracing",
- "url",
- "zeroize",
-]
-
-[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3435,6 +3360,81 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "slopbot-core"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "hex",
+ "imagesize",
+ "jiff",
+ "percent-encoding",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "rust_decimal",
+ "rustix",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "slopbot-fluxer"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures-util",
+ "jiff",
+ "percent-encoding",
+ "regex",
+ "reqwest",
+ "serde_json",
+ "slopbot-core",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "slopbot-matrix"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "jiff",
+ "matrix-sdk",
+ "matrix-sdk-crypto",
+ "matrix-sdk-sqlite",
+ "percent-encoding",
+ "pulldown-cmark",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "slopbot-core",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "url",
+ "zeroize",
+]
 
 [[package]]
 name = "smallvec"
