@@ -11,7 +11,12 @@ env:
   # renovate: datasource=github-releases depName=sigstore/cosign
   COSIGN_VERSION: v3.1.4
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
   native:
+    needs: verify
     strategy:
       matrix:
         arch: [amd64, arm64]
@@ -53,11 +58,35 @@ jobs:
           outputs: type=image,name=ghcr.io/linus-sexy-tips/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           sbom: generator=docker/buildkit-syft-scanner:1.12.1@sha256:873a7458c3c8ac8e32c7b796c10e1600b07b963d2aa000a72a2d97aaaa2d6315
-      - run: echo "${{ steps.build.outputs.digest }}" > ${{ matrix.arch }}
+      - id: platform
+        env:
+          IMAGE: ghcr.io/linus-sexy-tips/${{ matrix.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "$DIGEST" > "$ARCH"
+          platform=$(docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" |
+            jq -er --arg arch "$ARCH" '[.manifests[] | select(.platform.os=="linux" and .platform.architecture==$arch) | .digest] | select(length==1) | .[0]')
+          [[ $platform =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$platform" >> "$GITHUB_OUTPUT"
+      - uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          image: ghcr.io/linus-sexy-tips/${{ matrix.image }}@${{ steps.platform.outputs.digest }}
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          format: spdx-json
+          output-file: ${{ matrix.image }}-${{ matrix.arch }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - run: |
+          jq -e '[.packages[].externalRefs[]? | select(.referenceType=="purl") | .referenceLocator | select(startswith("pkg:cargo/"))] | (length > 50 and any(startswith("pkg:cargo/tokio@")) and any(startswith("pkg:cargo/clanker-core@")))' "${{ matrix.image }}-${{ matrix.arch }}.spdx.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ matrix.image }}-${{ matrix.arch }}
-          path: ${{ matrix.arch }}
+          path: |
+            ${{ matrix.arch }}
+            *.spdx.json
           overwrite: true
 
   index:
@@ -93,6 +122,12 @@ jobs:
           cosign-release: ${{ env.COSIGN_VERSION }}
       - id: index
         run: |
+          for arch in amd64 arm64; do
+            [[ -f $arch && ! -L $arch && $(wc -c < "$arch") -eq 72 ]]
+            LC_ALL=C grep -Exq 'sha256:[0-9a-f]{64}' "$arch"
+            test -s "$NAME-$arch.spdx.json"
+          done
+          [[ $(cat amd64) != "$(cat arm64)" ]]
           version=${GITHUB_REF_NAME#v}
           tags=(-t "$IMAGE:$version")
           if [[ $version != *-* ]]; then tags+=(-t "$IMAGE:${version%.*}"); fi
@@ -109,19 +144,9 @@ jobs:
           subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
-      - uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
-        with:
-          image: ${{ env.IMAGE }}@${{ steps.index.outputs.digest }}
-          registry-username: ${{ github.actor }}
-          registry-password: ${{ secrets.GITHUB_TOKEN }}
-          format: spdx-json
-          output-file: ${{ matrix.image }}.spdx.json
-          upload-artifact: false
-          upload-release-assets: false
       - run: |
           cosign verify "$(cat "$NAME.digest")" --certificate-identity "$IDENTITY" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
-          jq -e '[.packages[].externalRefs[]? | select(.referenceType=="purl") | .referenceLocator | select(startswith("pkg:cargo/"))] | (length > 50 and any(startswith("pkg:cargo/tokio@")) and any(startswith("pkg:cargo/clanker-core@")))' "$NAME.spdx.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.image }}
@@ -149,7 +174,7 @@ jobs:
           prerelease=false
           if [[ $tag == *-* ]]; then prerelease=true; fi
           for name in clanker clanker-matrix; do
-            test -s "$name.spdx.json"
+            for arch in amd64 arm64; do test -s "$name-$arch.spdx.json"; done
             ref=$(cat "$name.digest")
             cat >>notes.md <<END
           ## $name

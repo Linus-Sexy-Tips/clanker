@@ -578,3 +578,45 @@ fn closing_tags_are_escaped_for_both_platforms() {
         assert!(clanker_core::escape_message(tag).starts_with(r"<\/"));
     }
 }
+#[test]
+fn release_verifies_before_publishing_and_rejects_bad_digests() {
+    use std::process::Command;
+    let workflow = include_str!("../../../.github/workflows/release.yml");
+    assert!(workflow.contains("uses: ./.github/workflows/ci.yml"));
+    assert!(workflow.contains("native:\n    needs: verify"));
+    let script = workflow
+        .split("      - id: index\n        run: |\n")
+        .nth(1)
+        .unwrap()
+        .split("          version=")
+        .next()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for arch in ["amd64", "arm64"] {
+        std::fs::write(dir.path().join(format!("test-{arch}.spdx.json")), "{}").unwrap();
+    }
+    std::fs::write(
+        dir.path().join("amd64"),
+        format!("sha256:{}\n", "a".repeat(64)),
+    )
+    .unwrap();
+    let good = format!("sha256:{}\n", "b".repeat(64));
+    for (digest, ok) in [
+        (good.clone(), true),
+        (format!("{good}extra"), false),
+        ("sha256:bad\n".into(), false),
+        (good.replace('b', "z"), false),
+    ] {
+        std::fs::write(dir.path().join("arm64"), digest).unwrap();
+        assert_eq!(
+            Command::new("bash")
+                .args(["-ec", script])
+                .env("NAME", "test")
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success(),
+            ok
+        );
+    }
+}
