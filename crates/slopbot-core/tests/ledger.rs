@@ -14,7 +14,7 @@ fn opens_populated_node_v4_in_place() -> anyhow::Result<()> {
     let mut db = Store::open(&path)?;
     let day = "2026-12-22";
     assert_eq!(db.totals("2", day)?, (1500, 2000));
-    assert_eq!(db.stats(day)?, [2, 2000, 224, 160, 2, 4]);
+    assert_eq!(db.stats(day)?, [2, 2000, 14, 50, 160, 2, 4]);
     assert_eq!(db.setting("personality")?.as_deref(), Some("brief"));
     assert!(!db.mark("alert", "monthly-80", "2026-12")?);
     let p = db.policy(&Config::default())?;

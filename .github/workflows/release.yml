@@ -13,6 +13,8 @@ env:
 jobs:
   verify:
     uses: ./.github/workflows/ci.yml
+    with:
+      containers: false
     permissions:
       contents: read
   native:
@@ -70,6 +72,14 @@ jobs:
             jq -er --arg arch "$ARCH" '[.manifests[] | select(.platform.os=="linux" and .platform.architecture==$arch) | .digest] | select(length==1) | .[0]')
           [[ $platform =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=$platform" >> "$GITHUB_OUTPUT"
+      - name: Smoke test the built image
+        env:
+          IMAGE: ghcr.io/linus-sexy-tips/${{ matrix.image }}
+          DIGEST: ${{ steps.platform.outputs.digest }}
+        run: |
+          docker pull "$IMAGE@$DIGEST"
+          docker tag "$IMAGE@$DIGEST" "${{ matrix.image }}:ci"
+          bash .github/smoke.sh "${{ matrix.image }}"
       - uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
           image: ghcr.io/linus-sexy-tips/${{ matrix.image }}@${{ steps.platform.outputs.digest }}

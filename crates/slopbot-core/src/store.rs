@@ -271,8 +271,18 @@ impl Store {
         }
         Ok((today, total))
     }
-    pub fn stats(&self, day: &str) -> Result<[i64; 6]> {
-        Ok(self.db.query_row("SELECT count(*),sum(cost),sum(input_tokens+cache_read_tokens+cache_write_1h_tokens+cache_write_5m_tokens),sum(cache_read_tokens),sum(web_searches),sum(web_fetches) FROM usage WHERE day=?",[day],|r|{let mut a=[0;6];for(i,x)in a.iter_mut().enumerate(){*x=r.get::<_,Option<i64>>(i)?.unwrap_or(0)}Ok(a)})?)
+    pub fn stats(&self, day: &str) -> Result<[i64; 7]> {
+        Ok(self.db.query_row(
+            "SELECT count(*),sum(cost),sum(input_tokens),sum(cache_write_1h_tokens+cache_write_5m_tokens),sum(cache_read_tokens),sum(web_searches),sum(web_fetches) FROM usage WHERE day=?",
+            [day],
+            |r| {
+                let mut a = [0; 7];
+                for (i, x) in a.iter_mut().enumerate() {
+                    *x = r.get::<_, Option<i64>>(i)?.unwrap_or(0);
+                }
+                Ok(a)
+            },
+        )?)
     }
     pub fn per_user(&self, day: &str) -> Result<Vec<(String, i64, i64)>> {
         Ok(self.db.prepare("SELECT u.user_id,sum(CASE WHEN day=? AND u.ts>coalesce(r.ts,0) THEN cost ELSE 0 END), sum(cost) FROM usage u LEFT JOIN daily_resets r ON u.user_id=r.user_id WHERE month=? GROUP BY u.user_id ORDER BY 3 DESC,1")?.query_map([day,&day[..7]],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)

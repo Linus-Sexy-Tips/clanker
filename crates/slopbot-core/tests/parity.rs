@@ -202,12 +202,25 @@ fn operator_commands_and_audit() {
             user,
             &[],
             parse(raw, true, target).unwrap(),
-            "connected",
+            &slopbot_core::commands::StatusContext {
+                connection: "connected".into(),
+                uptime_secs: 632,
+                group_names: [("7".into(), "Test Guild".into())].into(),
+                ..Default::default()
+            },
         )
         .unwrap()
     };
     let help = run("1", "help").text;
-    assert!(help.contains("SlopBot") && help.contains(&s.config.source_url));
+    assert!(
+        help.contains("**SlopBot** is an AI assistant: a bot, not a person.")
+            && help.contains("\n- Mention me with a question")
+            && help.contains("\nOwner commands:\n- `personality`:")
+            && help.contains(&format!(
+                "Source code (AGPL-3.0): <{}>",
+                s.config.source_url
+            ))
+    );
     run("1", "admin add user <@!2>");
     assert!(run("2", "grant community 7").audit);
     assert!(!run("2", "revoke user 1").audit);
@@ -220,7 +233,10 @@ fn operator_commands_and_audit() {
     run("2", "grant user 4");
     run("2", "revoke user 4");
     run("1", "personality set Keep\n  spaces");
-    assert_eq!(run("1", "personality").text, "Keep\n  spaces");
+    assert_eq!(
+        run("1", "personality").text,
+        "**Personality and style** (custom):\n> Keep\n>   spaces"
+    );
     assert_eq!(
         run("1", "presence set hello   there").presence.unwrap(),
         "hello there"
@@ -229,6 +245,16 @@ fn operator_commands_and_audit() {
     assert_eq!(
         run("1", "presence reset").presence.unwrap(),
         s.config.presence.custom_status
+    );
+    let status = run("1", "status").text;
+    assert!(
+        status.contains("**SlopBot ")
+            && status.contains("up 10 min, gateway connected")
+            && status.contains("Communities: Test Guild (7)")
+            && status.contains(
+                "Cache today: n/a of prompt tokens read from cache (0 read, 0 written, 0 uncached)"
+            )
+            && status.contains("Requests: 0 running, 0 waiting. Replay cache: 0 turns.")
     );
     for cmd in [
         "usage",
@@ -515,9 +541,16 @@ fn role_grants_do_not_imply_dm_and_usage_names_reset() {
     let s = load("[guilds.7]\nroles=['3']");
     let db = Store::open(":memory:").unwrap();
     let run = |user: &str, k: &str| {
-        execute(&s, &db, user, &["3".into()], Command::Basic(k.into()), "")
-            .unwrap()
-            .text
+        execute(
+            &s,
+            &db,
+            user,
+            &["3".into()],
+            Command::Basic(k.into()),
+            &slopbot_core::commands::StatusContext::default(),
+        )
+        .unwrap()
+        .text
     };
     assert!(!run("2", "help").contains("DM me"));
     assert!(run("1", "access").contains("<@&3>"));

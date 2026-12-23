@@ -395,4 +395,12 @@ impl Platform for Reply {
         }
         .into()
     }
+    fn group_names(&self) -> std::collections::HashMap<String, String> {
+        self.app
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .guilds
+            .clone()
+    }
 }

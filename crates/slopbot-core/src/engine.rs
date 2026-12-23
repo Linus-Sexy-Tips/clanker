@@ -40,6 +40,9 @@ pub trait Platform: Sync {
     async fn dm(&self, user: &str, text: &str) -> Result<()>;
     async fn presence(&self, text: String);
     fn state(&self) -> String;
+    fn group_names(&self) -> HashMap<String, String> {
+        HashMap::new()
+    }
     fn customize(&self, _tier: &mut Tier) {}
 }
 pub struct Engine {
@@ -349,12 +352,19 @@ impl Engine {
             };
             let active = l.max_concurrent - self.slots.available_permits();
             let queued = l.max_queue + l.max_concurrent - self.capacity.available_permits();
-            let status = format!(
-                "{} • up {} s • {active} active, {} queued",
-                p.state(),
-                self.started.elapsed().as_secs(),
-                queued.saturating_sub(active)
-            );
+            let replay_entries = self
+                .replay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len();
+            let status = commands::StatusContext {
+                connection: p.state(),
+                uptime_secs: self.started.elapsed().as_secs(),
+                active,
+                queued: queued.saturating_sub(active),
+                replay_entries,
+                group_names: p.group_names(),
+            };
             let a = commands::execute(
                 s,
                 &self
@@ -713,6 +723,6 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(db.totals("1", &date).unwrap(), (1000, 1100));
-        assert_eq!(db.stats(&date).unwrap(), [2, 1100, 0, 0, 1, 0]);
+        assert_eq!(db.stats(&date).unwrap(), [2, 1100, 0, 0, 0, 1, 0]);
     }
 }

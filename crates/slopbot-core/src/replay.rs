@@ -133,6 +133,12 @@ fn retained(entry: &Entry) -> Option<usize> {
         .try_fold(n, |n, v| n.checked_add(retained_value(v)?))
 }
 impl Replay {
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
     pub fn changed_since(&self, id: &str, at: Instant) -> bool {
         self.overflow.is_some_and(|t| t >= at)
             || self.changed.get(id).is_some_and(|(t, _)| *t >= at)

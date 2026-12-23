@@ -285,6 +285,18 @@ impl Platform for Reply {
         self.app.presence(text).await;
     }
     fn state(&self) -> String {
-        "Matrix connected".into()
+        "connected".into()
+    }
+    fn group_names(&self) -> std::collections::HashMap<String, String> {
+        self.app
+            .config
+            .rooms
+            .keys()
+            .filter_map(|id| {
+                let rid = matrix_sdk::ruma::RoomId::parse(id.as_str()).ok()?;
+                let name = self.app.client.get_room(&rid)?.name()?;
+                Some((id.clone(), name))
+            })
+            .collect()
     }
 }

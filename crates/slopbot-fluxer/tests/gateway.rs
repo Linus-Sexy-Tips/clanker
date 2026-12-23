@@ -146,7 +146,7 @@ async fn gateway() {
         http::body(&requests[1])["content"]
             .as_str()
             .unwrap()
-            .contains("Today")
+            .contains("Your usage today:")
     );
     assert!(dir.path().join("heartbeat").exists());
     for _ in 0..100 {

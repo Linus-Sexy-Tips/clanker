@@ -136,7 +136,10 @@ fn room_grants_round_trip_and_help_discloses_providers() {
             OWNER,
             &[],
             config::command(cmd, true).unwrap(),
-            "ok",
+            &slopbot_core::commands::StatusContext {
+                connection: "connected".into(),
+                ..Default::default()
+            },
         )
         .unwrap()
         .text
@@ -157,7 +160,10 @@ fn room_grants_round_trip_and_help_discloses_providers() {
     assert!(run("grant room !other").contains("config"));
     let help = run("help");
     assert!(
-        help.contains("E2EE") && help.contains(&s.config.source_url) && help.contains("user|room")
+        help.contains("E2EE")
+            && help.contains(&s.config.source_url)
+            && help.contains("`grant room <!room>`")
+            && help.contains("\nOwner commands:\n- `personality`:")
     );
 }
 #[test]

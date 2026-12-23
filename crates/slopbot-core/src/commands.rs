@@ -118,18 +118,57 @@ pub struct Answer {
     pub presence: Option<String>,
     pub blocked: Option<String>,
 }
+#[derive(Default)]
+pub struct StatusContext {
+    pub connection: String,
+    pub uptime_secs: u64,
+    pub active: usize,
+    pub queued: usize,
+    pub replay_entries: usize,
+    pub group_names: std::collections::HashMap<String, String>,
+}
+fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        return "less than 1 min".into();
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins} min");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if hours < 24 {
+        return if rem_mins == 0 {
+            format!("{hours} h")
+        } else {
+            format!("{hours} h {rem_mins} min")
+        };
+    }
+    let days = hours / 24;
+    let rem_hours = hours % 24;
+    if rem_hours == 0 {
+        format!("{days} d")
+    } else {
+        format!("{days} d {rem_hours} h")
+    }
+}
+fn named_group(names: &std::collections::HashMap<String, String>, id: &str) -> String {
+    match names.get(id).filter(|n| !n.is_empty()) {
+        Some(name) => format!("{name} ({id})"),
+        None => id.to_owned(),
+    }
+}
 pub fn execute(
     s: &Settings,
     db: &Store,
     user: &str,
     roles: &[String],
     cmd: Command,
-    status: &str,
+    status: &StatusContext,
 ) -> Result<Answer> {
     let c = &s.config;
     let p = db.policy(c)?;
     anyhow::ensure!(!p.blocked.contains(user), "blocked user");
-    let groups = if c.matrix { "rooms" } else { "communities" };
     let owner = user == c.owner_id;
     let operator = owner || p.admins.contains(user);
     let pro = p.pro(c, user, roles);
@@ -160,12 +199,13 @@ pub fn execute(
     let personal = cap(limit);
     let budget = if c.limits.enabled {
         format!(
-            "Your daily cap is {}. The shared monthly cap is {}.",
+            "Limits: {} {} per day, {} per month for everyone.",
             fmt(limit),
+            if pro { "for you" } else { "per person" },
             fmt(usd(c.limits.monthly_usd))
         )
     } else {
-        "Spend caps are off.".into()
+        "Limits: spend caps are off (usage is still tracked).".into()
     };
     if !operator && !matches!(&cmd,Command::Basic(k) if k=="usage"||k=="help") {
         return reply("That command is only for the bot's operator.");
@@ -262,91 +302,214 @@ pub fn execute(
                 } else {
                     ""
                 };
-                let web = if t.searches + t.fetches == 0 {
-                    "Web tools are disabled.".into()
+                let via_web = if c.tools.provider == "exa" {
+                    " via Exa"
+                } else {
+                    ""
+                };
+                let web = match (t.searches > 0, t.fetches > 0) {
+                    (true, true) => format!("I can search the web and read links{via_web}."),
+                    (true, false) => format!("I can search the web{via_web}."),
+                    (false, true) => format!("I can read links{via_web}."),
+                    (false, false) => "I can't use the web.".into(),
+                };
+                let model_line = if t.provider == "anthropic" {
+                    format!(
+                        "with Claude (`{}`, effort {}) from Anthropic.",
+                        t.model, t.effort
+                    )
                 } else {
                     format!(
-                        "I can run up to {} web searches and read {} pages via {}.",
-                        t.searches,
-                        t.fetches,
-                        label(&c.tools.provider)
+                        "with `{}` (effort {}) via {}.",
+                        t.model,
+                        t.effort,
+                        label(&t.provider)
                     )
                 };
-                let mut h = format!(
-                    "**SlopBot** is an AI assistant. I use {} with {} at {} effort{}.\nMention me or reply to my answer to continue.{dm} I send only this reply chain to {}.\n{web}\nCommands: help, usage. {budget}\nSource: <{}>",
-                    t.model,
-                    label(&t.provider),
-                    t.effort,
-                    if pro { " (pro)" } else { "" },
-                    label(&t.provider),
-                    c.source_url
-                );
+                let mut lines = vec![
+                    format!(
+                        "**SlopBot** is an AI assistant: a bot, not a person. It answers {}{model_line}",
+                        if pro { "you (pro) " } else { "" }
+                    ),
+                    String::new(),
+                ];
                 if c.matrix {
-                    h += "\nEnd-to-end encryption (E2EE) ends at SlopBot. I send decrypted prompts and attachments to the configured model provider and queries and URLs to the search provider.";
+                    lines.push(format!(
+                        "- Mention me, reply to one of my messages, or start with `!slopbot` to ask a question.{dm}"
+                    ));
+                    lines.push(format!(
+                        "- I only see the reply chain or thread you're in, not the rest of the room. End-to-end encryption (E2EE) ends at SlopBot: decrypted prompts and attachments are sent to {} to write the answer.",
+                        label(&t.provider)
+                    ));
+                    lines.push(format!("- {web}"));
+                    lines.push(
+                        "- Commands: mention me or use `!slopbot` with just `help` or `usage`."
+                            .into(),
+                    );
+                } else {
+                    lines.push(format!(
+                        "- Mention me with a question, or reply to one of my messages to continue.{dm}"
+                    ));
+                    lines.push(format!(
+                        "- I only see the reply chain you're in, not the rest of the channel. That chain is sent to {} to write the answer.",
+                        label(&t.provider)
+                    ));
+                    lines.push(format!("- {web}"));
+                    lines.push("- Commands: mention me with just `help` or `usage`.".into());
                 }
-                if operator && c.matrix {
-                    h += "\nstatus, usage all, access, grant/revoke user|room <id>, block/unblock user <id>, pro, pro add/remove user <id>."
-                } else if operator {
-                    h += "\nstatus, usage all, access, grant/revoke user|role|community <id>, block/unblock user <id>, pro, pro add/remove user|role <id>."
+                lines.push(String::new());
+                lines.push(budget);
+                lines.push(format!("Source code (AGPL-3.0): <{}>", c.source_url));
+                if operator {
+                    lines.push(String::new());
+                    lines.push(if owner {
+                        "Owner commands:".into()
+                    } else {
+                        "Admin commands (you can't change the owner's or other admins' access):"
+                            .into()
+                    });
+                    if owner {
+                        lines.push("- `personality`: show the personality and response style; `personality set <text>` replaces it, `personality reset` restores the default".into());
+                        lines.push("- `presence`: show the bot's status message; `presence set <text>` changes it, `presence clear` removes it, `presence reset` restores the config's".into());
+                    }
+                    lines.push("- `access`: who may use the bot, and who gets the pro tier".into());
+                    if c.matrix {
+                        lines.push("- `grant user <@user:server>`, `revoke user <@user:server>`: direct access by Matrix user ID".into());
+                        lines.push("- `grant room <!room>`, `revoke room <!room>`: every member of a listed room (not in DMs)".into());
+                        lines.push("- `block user <@user:server>`, `unblock user <@user:server>`: a blocked user can't use the bot, whatever their grants".into());
+                        lines.push("- `pro`: who gets the pro tier; `pro add user <@user:server>`, `pro remove user <@user:server>`".into());
+                    } else {
+                        lines.push("- `grant user @user`, `grant role @role`, `revoke user @user`, `revoke role @role` (IDs work too)".into());
+                        lines.push("- `grant community <ID>`, `revoke community <ID>`: every member of a listed community (not in DMs)".into());
+                        lines.push("- `block user @user`, `unblock user @user`: a blocked user can't use the bot, whatever their grants and roles".into());
+                        lines.push("- `pro`: who gets the pro tier; `pro add user @user`, `pro add role @role`, `pro remove user @user`, `pro remove role @role` (IDs work too)".into());
+                    }
+                    lines.push("- `status`, `usage all`".into());
+                    if owner {
+                        let target = if c.matrix { "<@user:server>" } else { "@user" };
+                        lines.push(format!("- `admin add user {target}`, `admin remove user {target}`: admins can use the commands above except personality, presence and reset, and can't change your or other admins' access"));
+                        lines.push(format!("- `reset {target}`: clear the user's usage for today (the monthly total keeps counting it)"));
+                    }
                 }
-                if owner {
-                    h += "\npersonality [set <text>|reset], presence [set <text>|clear|reset], reset <user>, admin add/remove user <id>."
-                }
-                h
+                lines.join("\n")
             }
             "usage" => {
                 let (a, b) = db.totals(user, &d)?;
                 format!(
-                    "Today: {}{personal}.\nEveryone this month: {}{monthly}.",
+                    "Your usage today: {}{personal}.\nEveryone this month: {}{monthly}.",
                     fmt(a),
                     fmt(b)
                 )
             }
             "usage all" => {
-                let mut text = format!(
+                let rows = db.per_user(&d)?;
+                let mut lines = vec![format!(
                     "**Usage this month:** {}{monthly}",
                     fmt(db.totals(user, &d)?.1)
-                );
-                for (id, a, b) in db.per_user(&d)?.iter().take(50) {
-                    let id = mention("user", id);
-                    text += &format!("\n{id} — {} this month, {} today", fmt(*b), fmt(*a))
+                )];
+                if rows.is_empty() {
+                    lines.push("No requests yet this month.".into());
+                } else {
+                    for (id, a, b) in rows.iter().take(50) {
+                        lines.push(format!(
+                            "- {}: {} this month, {} today",
+                            mention("user", id),
+                            fmt(*b),
+                            fmt(*a)
+                        ));
+                    }
+                    if rows.len() > 50 {
+                        lines.push(format!("…and {} more.", rows.len() - 50));
+                    }
                 }
-                text
+                lines.join("\n")
             }
             "status" => {
-                let [calls, cost, prompt, read, search, fetch] = db.stats(&d)?;
+                let [calls, cost, input, written, read, search, fetch] = db.stats(&d)?;
+                let prompt = input + written + read;
                 let t = s.tier(false, None);
+                let std = format!(
+                    "`{}` ({}, effort {})",
+                    t.model,
+                    label(&t.provider),
+                    t.effort
+                );
                 let pro = if c.pro.enabled {
                     let t = s.tier(true, None);
-                    format!(" • Pro {} / {} ({})", label(&t.provider), t.model, t.effort)
+                    format!(
+                        "; pro: `{}` ({}, effort {})",
+                        t.model,
+                        label(&t.provider),
+                        t.effort
+                    )
                 } else {
                     String::new()
                 };
-                let web = label(&c.tools.provider);
+                let web = if c.tools.provider == "exa" {
+                    "; web: Exa"
+                } else {
+                    ""
+                };
                 let cache = if prompt > 0 {
                     format!("{:.0}%", 100. * read as f64 / prompt as f64)
                 } else {
                     "n/a".into()
                 };
+                let mut group_ids: Vec<&String> = c.guilds.keys().collect();
+                group_ids.sort();
+                let groups_list = if group_ids.is_empty() {
+                    "none".into()
+                } else {
+                    group_ids
+                        .into_iter()
+                        .map(|id| named_group(&status.group_names, id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let plural = |n: i64, one: &str, many: &str| {
+                    format!("{n} {}", if n == 1 { one } else { many })
+                };
+                let conn_prefix = if c.matrix { "sync" } else { "gateway" };
+                let conn_state = if status.connection.is_empty() {
+                    "unknown"
+                } else {
+                    status.connection.as_str()
+                };
                 format!(
-                    "SlopBot {} • {status}\n{} / {} ({}){pro} • Web {web} • {} {groups}\nToday: {calls} calls, {}, {cache} cache hits, {search} searches, {fetch} fetches\nMonth: {}{monthly}",
+                    "**SlopBot {}**: up {}, {conn_prefix} {conn_state}\nModel: {std}{pro}{web}\n{}: {groups_list}\nToday: {}, {}, {}, {}\nCache today: {cache} of prompt tokens read from cache ({read} read, {written} written, {input} uncached)\nThis month: {}{monthly}\nRequests: {} running, {} waiting. Replay cache: {}.",
                     env!("CARGO_PKG_VERSION"),
-                    label(&t.provider),
-                    t.model,
-                    t.effort,
-                    c.guilds.len(),
+                    format_duration(status.uptime_secs),
+                    if c.matrix { "Rooms" } else { "Communities" },
+                    plural(calls, "API call", "API calls"),
                     fmt(cost),
-                    fmt(db.totals(user, &d)?.1)
+                    plural(search, "search", "searches"),
+                    plural(fetch, "fetch", "fetches"),
+                    fmt(db.totals(user, &d)?.1),
+                    status.active,
+                    status.queued,
+                    plural(status.replay_entries as i64, "turn", "turns"),
                 )
             }
-            "personality" if owner => db.setting(&key)?.unwrap_or_else(|| s.personality.clone()),
+            "personality" if owner => {
+                let custom = db.setting(&key)?;
+                let (kind, body) = match custom.as_deref() {
+                    Some(v) => ("custom", v),
+                    None => ("default", s.personality.as_str()),
+                };
+                let quoted = body
+                    .lines()
+                    .map(|line| format!("> {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("**Personality and style** ({kind}):\n{quoted}")
+            }
             "presence" if owner => format!(
                 "Current status: {}",
                 db.setting(&key)?
                     .unwrap_or_else(|| c.presence.custom_status.clone())
             ),
             "access" | "pro" => {
-                let mut text = String::new();
+                let mut lines = Vec::new();
                 if key == "access" {
                     let mut roles = p.roles.clone();
                     for (g, group) in &c.guilds {
@@ -360,51 +523,85 @@ pub fn execute(
                     let (groups, other): (std::collections::BTreeMap<_, _>, _) = roles
                         .into_iter()
                         .partition(|(r, _)| c.guilds.contains_key(r));
-                    text = format!(
-                        "**Access**\nAdmins: {}\nBlocked: {}\nUsers: {}",
-                        list("user", p.admins.iter()),
-                        list("user", p.blocked.iter()),
-                        members("user", &p.users, true)
-                    );
-                    if c.matrix {
-                        text.push_str(&format!(
-                            "\nRooms: {}\nRevoked users: {}\nRevoked rooms: {}",
-                            members("community", &groups, true),
-                            members("user", &p.users, false),
-                            members("community", &groups, false)
-                        ));
-                    } else {
-                        text.push_str(&format!("\nRoles: {}\nCommunities: {}\nRevoked users: {}\nRevoked roles: {}\nRevoked communities: {}",members("role",&other,true),members("community",&groups,true),members("user",&p.users,false),members("role",&other,false),members("community",&groups,false)));
+                    lines.push("**Access** (the owner and admins always have it)".into());
+                    lines.push(format!("Admins: {}", list("user", p.admins.iter())));
+                    let everyone: Vec<String> = groups
+                        .iter()
+                        .filter(|(_, v)| **v)
+                        .map(|(k, _)| named_group(&status.group_names, k))
+                        .collect();
+                    if !everyone.is_empty() {
+                        lines.push(format!("Everyone in: {} (not in DMs)", everyone.join(", ")));
                     }
-                }
-                if c.pro.enabled || key == "pro" {
+                    lines.push(format!("Users: {}", members("user", &p.users, true)));
+                    if !c.matrix {
+                        lines.push(format!("Roles: {}", members("role", &other, true)));
+                    }
+                    if c.pro.enabled {
+                        lines.push(format!(
+                            "Pro users: {}",
+                            members("user", &p.pro_users, true)
+                        ));
+                        let pro_roles = members("role", &p.pro_roles, true);
+                        if !c.matrix && pro_roles != "none" {
+                            lines.push(format!("Pro roles: {pro_roles}"));
+                        }
+                    } else {
+                        lines.push("Pro tier: off".into());
+                    }
+                    lines.push(format!("Blocked users: {}", list("user", p.blocked.iter())));
+                    let rev_users = members("user", &p.users, false);
+                    if rev_users != "none" {
+                        lines.push(format!("Revoked users: {rev_users}"));
+                    }
+                    let rev_roles = members("role", &other, false);
+                    if !c.matrix && rev_roles != "none" {
+                        lines.push(format!("Revoked roles: {rev_roles}"));
+                    }
+                    let rev_groups: Vec<String> = groups
+                        .iter()
+                        .filter(|(_, v)| !**v)
+                        .map(|(k, _)| named_group(&status.group_names, k))
+                        .collect();
+                    if !rev_groups.is_empty() {
+                        lines.push(format!(
+                            "Revoked {}: {}",
+                            if c.matrix { "rooms" } else { "communities" },
+                            rev_groups.join(", ")
+                        ));
+                    }
+                } else {
                     if !c.pro.enabled {
-                        return reply("The pro tier is off.");
+                        return reply(
+                            "The pro tier is off. Turn it on with `enabled = true` under `[pro]` in the config.",
+                        );
                     }
                     let tier = s.tier(true, None);
-                    if c.matrix {
-                        text.push_str(&format!(
-                            "\n**Pro** — {} / {} at {} effort\nUsers: {}\nRemoved users: {}",
-                            tier.provider,
-                            tier.model,
-                            tier.effort,
-                            members("user", &p.pro_users, true),
-                            members("user", &p.pro_users, false)
-                        ));
+                    let cap_note = if c.limits.enabled {
+                        format!(", {} per person per day", fmt(usd(c.pro.user_daily_usd)))
                     } else {
-                        text += &format!(
-                            "\n**Pro** — {} / {} at {} effort\nUsers: {}\nRoles: {}\nRemoved users: {}\nRemoved roles: {}",
-                            tier.provider,
-                            tier.model,
-                            tier.effort,
-                            members("user", &p.pro_users, true),
-                            members("role", &p.pro_roles, true),
-                            members("user", &p.pro_users, false),
-                            members("role", &p.pro_roles, false)
-                        )
+                        String::new()
+                    };
+                    lines.push(format!(
+                        "**Pro tier**: `{}` ({}, effort {}{cap_note})",
+                        tier.model,
+                        label(&tier.provider),
+                        tier.effort
+                    ));
+                    lines.push(format!("Users: {}", members("user", &p.pro_users, true)));
+                    if !c.matrix {
+                        lines.push(format!("Roles: {}", members("role", &p.pro_roles, true)));
+                    }
+                    let rem_users = members("user", &p.pro_users, false);
+                    if rem_users != "none" {
+                        lines.push(format!("Removed users: {rem_users}"));
+                    }
+                    let rem_roles = members("role", &p.pro_roles, false);
+                    if !c.matrix && rem_roles != "none" {
+                        lines.push(format!("Removed roles: {rem_roles}"));
                     }
                 }
-                text
+                lines.join("\n")
             }
             _ => "Only the owner can do that.".into(),
         },
