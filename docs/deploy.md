@@ -87,7 +87,7 @@ Mount the existing config at `/config/slopbot.toml` and update `source_url` to p
 
 Use Continuwuity v26.11.1 or newer with internal or hybrid authentication. Create a dedicated regular account with a fixed device ID and a non-expiring token. Use a fresh device without an existing encryption identity. SlopBot does not perform OIDC, MAS, or application service login. Manage the display name and avatar in the account settings.
 
-Copy [slopbot-matrix.example.toml](../slopbot-matrix.example.toml) to the Matrix config directory as `slopbot.toml`. Set the homeserver HTTPS origin, bot MXID, device ID, and owner MXID. List each allowed room by ID. Add permitted inviters and users separately. Tell members that SlopBot decrypts their requests and sends the selected conversation to external providers.
+Copy [slopbot-matrix.example.toml](../slopbot-matrix.example.toml) to the Matrix config directory as `slopbot.toml`. Set the homeserver origin (HTTPS, or loopback HTTP for a co-located homeserver), bot MXID, device ID, and owner MXID. List each allowed room by ID. Add permitted inviters and users separately. Tell members that SlopBot decrypts their requests and sends the selected conversation to external providers.
 
 Create secrets named `matrix_access_token` and `matrix_store_passphrase`. Generate a strong, unique passphrase. Leave room-key backup off unless you intend to enable it at initialization.
 

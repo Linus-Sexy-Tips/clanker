@@ -111,14 +111,17 @@ pub fn parse(text: &str, dir: &Path) -> Result<(Settings, Matrix)> {
     let mut c: Config = decode(table.into(), "")?;
     let url = Url::parse(&m.homeserver_url).context("matrix.homeserver_url: invalid URL")?;
     ensure!(
-        url.scheme() == "https"
+        (url.scheme() == "https"
+            || (url.scheme() == "http"
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))))
             && url.host().is_some()
             && url.username().is_empty()
             && url.password().is_none()
+            && !m.homeserver_url.contains('@')
             && url.query().is_none()
             && url.fragment().is_none()
             && url.path() == "/",
-        "matrix.homeserver_url: expected HTTPS homeserver origin"
+        "matrix.homeserver_url: expected HTTPS homeserver origin (or loopback HTTP)"
     );
     ensure!(user(&m.user_id), "matrix.user_id: invalid MXID");
     ensure!(

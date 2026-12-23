@@ -47,11 +47,25 @@ fn example_and_defaults() {
     let without_prefix = EXAMPLE.replace(r#"command_prefix = "!slopbot""#, "");
     let (_, defaults) = config::parse(&without_prefix, Path::new(".")).unwrap();
     assert_eq!(defaults.command_prefix, m.command_prefix);
+    for local in [
+        "http://127.0.0.1:6167",
+        "http://[::1]:6167",
+        "http://localhost:6167",
+    ] {
+        let (_, m) = config::parse(
+            &EXAMPLE.replace("https://matrix.example.org", local),
+            Path::new("."),
+        )
+        .unwrap();
+        assert_eq!(m.homeserver_url, local);
+    }
 }
 #[test]
 fn invalid_config() {
     for (from, to) in [
         ("https:", "http:"),
+        ("https://matrix.example.org", "http://127.0.0.1.example.org"),
+        ("https://matrix.example.org", "http://user@127.0.0.1:6167"),
         ("3000", "0"),
         (BOT, "@*:example.org"),
         (OWNER, "owner"),
