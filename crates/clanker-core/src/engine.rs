@@ -88,9 +88,12 @@ impl Account<'_> {
 }
 #[async_trait]
 impl Billing for Account<'_> {
-    async fn authorized(&self) -> bool {
-        let Some(p) = self.platform else { return true };
-        matches!(tokio::time::timeout_at(self.deadline,p.authorize(self.turn)).await,Ok(Ok(Some(roles))) if roles==self.turn.roles)
+    async fn authorized(&self, authors: &[String]) -> Result<bool> {
+        let Some(p) = self.platform else {
+            return Ok(true);
+        };
+        let roles = tokio::time::timeout_at(self.deadline, p.authorize(self.turn)).await??;
+        Ok(roles.as_ref() == Some(&self.turn.roles) && !self.engine.any_blocked(authors)?)
     }
     fn deadline(&self) -> tokio::time::Instant {
         self.deadline
@@ -277,6 +280,31 @@ impl Engine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, s| Arc::strong_count(s) > 1)
     }
+    pub fn replay_for(&self, answer: &str, fingerprint: &str) -> Result<Option<Arc<Chain>>> {
+        let hit = self
+            .replay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&self.settings.config.cache, answer, fingerprint);
+        if let Some(chain) = &hit
+            && self.any_blocked(&chain.authors)?
+        {
+            self.replay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .evict(answer);
+            return Ok(None);
+        }
+        Ok(hit)
+    }
+    fn any_blocked(&self, authors: &[String]) -> Result<bool> {
+        let policy = self
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .policy(&self.settings.config)?;
+        Ok(authors.iter().any(|a| policy.blocked.contains(a)))
+    }
     pub fn notice(&self, id: String) {
         let mut notices = self
             .notices
@@ -329,6 +357,12 @@ impl Engine {
                 cmd,
                 &status,
             )?;
+            if let Some(author) = a.blocked {
+                self.replay
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .block(&author);
+            }
             if let Some(v) = a.presence {
                 p.presence(v).await
             }
@@ -404,7 +438,18 @@ impl Engine {
             alerts: Default::default(),
             model_row: Default::default(),
         };
-        if let Some(reason) = account.check()? {
+        let reason = match account.check() {
+            Ok(reason) => reason,
+            Err(e) => {
+                p.finish(
+                    "I couldn't check the spending limit. Please try again later.",
+                    true,
+                )
+                .await?;
+                return Err(e);
+            }
+        };
+        if let Some(reason) = reason {
             let date = day(&s.zone);
             let monthly = reason != "daily";
             let due = self
@@ -508,7 +553,7 @@ impl Engine {
                 let ids = p.finish(&text, false).await.inspect_err(|_| {
                     tracing::warn!(kind = "delivery", "platform delivery failed")
                 })?;
-                if reusable {
+                if reusable && !self.any_blocked(&chain.authors)? {
                     self.replay
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)

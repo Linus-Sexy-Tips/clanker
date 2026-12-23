@@ -19,6 +19,8 @@ pub struct Chain {
     pub messages: Vec<V>,
     pub ids: Vec<String>,
     pub authors: Vec<String>,
+    /// Authors whose access granted URL or media permissions.
+    pub sources: Vec<String>,
     pub tokens: usize,
     pub images: usize,
     pub session: String,
@@ -40,6 +42,7 @@ impl Default for Chain {
             messages: vec![],
             ids: vec![],
             authors: vec![],
+            sources: vec![],
             tokens: 0,
             images: 0,
             session: String::new(),
@@ -51,6 +54,14 @@ impl Default for Chain {
     }
 }
 impl Chain {
+    pub fn author(&mut self, author: &str, source: bool) {
+        if !self.authors.iter().any(|a| a == author) {
+            self.authors.push(author.into());
+        }
+        if source && !self.sources.iter().any(|a| a == author) {
+            self.sources.push(author.into());
+        }
+    }
     /// Extend a cached prefix while keeping this turn's invalidation cutoff.
     pub fn resume(&mut self, prefix: &Self, anchor: &str) {
         *self = Self {
@@ -70,7 +81,7 @@ struct Entry {
 #[derive(Default)]
 pub struct Replay {
     items: VecDeque<Entry>,
-    changed: HashMap<String, Instant>,
+    changed: HashMap<String, (Instant, bool)>,
     overflow: Option<Instant>,
     bytes: usize,
 }
@@ -102,6 +113,7 @@ fn retained(entry: &Entry) -> Option<usize> {
     for v in [
         &c.ids,
         &c.authors,
+        &c.sources,
         &c.user_urls,
         &c.search_urls,
         &entry.answers,
@@ -122,20 +134,36 @@ fn retained(entry: &Entry) -> Option<usize> {
 }
 impl Replay {
     pub fn changed_since(&self, id: &str, at: Instant) -> bool {
-        self.overflow.is_some_and(|t| t >= at) || self.changed.get(id).is_some_and(|t| *t >= at)
+        self.overflow.is_some_and(|t| t >= at)
+            || self.changed.get(id).is_some_and(|(t, _)| *t >= at)
+    }
+    pub fn deleted(&self, id: &str) -> bool {
+        self.changed.get(id).is_some_and(|(_, deleted)| *deleted)
+    }
+    pub fn delete(&mut self, id: &str) {
+        self.change(id, true);
     }
     pub fn invalidate(&mut self, id: &str) {
+        self.change(id, self.deleted(id));
+    }
+    fn change(&mut self, id: &str, deleted: bool) {
         let now = Instant::now();
         if self.changed.len() >= 16384 {
             self.changed.clear();
             self.overflow = Some(now);
         }
-        self.changed.insert(id.to_owned(), now);
+        self.changed.insert(id.to_owned(), (now, deleted));
         self.evict(id)
     }
     pub fn evict(&mut self, id: &str) {
+        self.remove_where(|chain| chain.ids.iter().any(|i| i == id))
+    }
+    pub fn block(&mut self, author: &str) {
+        self.remove_where(|chain| chain.authors.iter().any(|a| a == author))
+    }
+    fn remove_where(&mut self, remove: impl Fn(&Chain) -> bool) {
         self.items.retain(|e| {
-            if e.chain.ids.iter().any(|i| i == id) {
+            if remove(&e.chain) {
                 self.bytes -= e.bytes;
                 false
             } else {
@@ -144,7 +172,8 @@ impl Replay {
         })
     }
     pub fn sweep(&mut self, c: &Cache) {
-        self.changed.retain(|_, t| t.elapsed().as_secs() < 3600);
+        self.changed
+            .retain(|_, (t, _)| t.elapsed().as_secs() < 3600);
         let ttl = Duration::from_secs(c.replay_ttl_seconds as u64);
         self.items.retain(|e| {
             if e.last.elapsed() >= ttl || e.chain.created.elapsed() >= ttl * 4 {
@@ -176,7 +205,7 @@ impl Replay {
                 .ids
                 .iter()
                 .chain(&answers)
-                .any(|id| self.changed.get(id).is_some_and(|t| *t >= chain.built))
+                .any(|id| self.changed.get(id).is_some_and(|(t, _)| *t >= chain.built))
         {
             return;
         }

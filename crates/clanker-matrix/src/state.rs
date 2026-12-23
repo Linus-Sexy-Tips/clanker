@@ -58,6 +58,13 @@ impl State {
         )?;
         Ok(Self { db, _lock: file })
     }
+    pub fn unbound(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM binding) AND NOT EXISTS(SELECT 1 FROM initializing)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
     pub fn initializing(&self, m: &Matrix) -> Result<bool> {
         if self
             .db

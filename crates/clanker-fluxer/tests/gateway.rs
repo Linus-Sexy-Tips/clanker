@@ -132,7 +132,9 @@ async fn gateway() {
         }
         send!(json!({"op":0,"t":"READY","s":42,"d":ready}));
         assert_eq!(recv!()["op"], 3);
-        send!(json!({"op":0,"t":"IGNORED","s":43,"d":dm}));
+        // A populated community can exceed 1 MiB in a single frame.
+        let thread = json!({"id":"10","name":"a".repeat(1000),"type":11,"parent_id":"8"});
+        send!(json!({"op":0,"t":"GUILD_CREATE","s":43,"d":{"id":"7","threads":vec![thread;1200]}}));
         send!(json!({"op":1,"d":null}));
         assert_eq!(recv!(), json!({"op":1,"d":43}));
         send!(json!({"op":11,"d":null}));

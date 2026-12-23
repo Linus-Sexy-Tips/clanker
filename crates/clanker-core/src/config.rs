@@ -420,31 +420,48 @@ pub fn table(text: &str) -> Result<toml::Table> {
 pub fn decode<T: serde::de::DeserializeOwned>(value: toml::Value, prefix: &str) -> Result<T> {
     use serde::de::IntoDeserializer;
     serde_path_to_error::deserialize(value.into_deserializer()).map_err(|e| {
-        // Unknown field names and map keys may themselves contain secrets.
-        let unknown = e.inner().message().starts_with("unknown field");
+        // Serde includes values in type errors. Only copy field names.
+        let message = e.inner().message();
+        let missing = message
+            .strip_prefix("missing field `")
+            .and_then(|s| s.split_once('`'))
+            .map(|(name, _)| name);
         let mut path = String::new();
         let segments = e.path().iter();
-        let count = segments.len().saturating_sub(usize::from(unknown));
-        for seg in segments.take(count) {
+        for seg in segments {
             use serde_path_to_error::Segment;
             match seg {
                 Segment::Map { key } => {
                     if !path.is_empty() {
                         path.push('.');
                     }
-                    path.push_str(key);
-                    if matches!(key.as_str(), "prices" | "rooms" | "guilds") {
-                        break;
+                    // Dynamic price keys are model IDs, not schema fields.
+                    if path != "prices."
+                        && (path != "guilds." || id(key))
+                        && key.len() <= 128
+                        && key
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || "_-!:.@/".contains(ch))
+                    {
+                        path.push_str(key);
+                    } else {
+                        path.push_str("<key>");
                     }
                 }
                 Segment::Seq { index } => path.push_str(&format!("[{index}]")),
                 _ => break,
             }
         }
-        let reason = if unknown {
+        let reason = if let Some(name) = missing {
+            if !path.is_empty() {
+                path.push('.');
+            }
+            path.push_str(name);
+            "missing field"
+        } else if message.starts_with("unknown field") {
             "unknown field"
         } else {
-            "invalid or missing value"
+            "invalid value"
         };
         let field = format!("{prefix}{path}");
         anyhow::anyhow!("{}: {reason}", field.trim_end_matches('.'))
@@ -503,15 +520,20 @@ impl Settings {
                 ["ws", "wss"],
             ),
         ] {
+            let url = Url::parse(raw).with_context(|| format!("{key}: invalid URL"))?;
             ensure!(
-                Url::parse(raw).is_ok_and(|u| (u.scheme() == schemes[1]
-                    || u.scheme() == schemes[0]
-                        && matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
-                    && u.username().is_empty()
-                    && u.password().is_none()
+                url.scheme() != schemes[0]
+                    || matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+                "{key}: non-local Fluxer URLs must use {}://",
+                schemes[1]
+            );
+            ensure!(
+                schemes.contains(&url.scheme())
+                    && url.username().is_empty()
+                    && url.password().is_none()
                     && !raw.contains('@')
-                    && u.host().is_some()
-                    && !raw.contains(['?', '#'])),
+                    && url.host().is_some()
+                    && !raw.contains(['?', '#']),
                 "{key}: expected {} or {} endpoint without query or fragment",
                 schemes[0],
                 schemes[1]

@@ -357,7 +357,21 @@ fn path_errors_exclude_values() {
         ("[limits]\nmax_queue=257", "limits.max_queue"),
         ("[tools.web_fetch]\nmax_uses=11", "tools.web_fetch.max_uses"),
         ("[model]\nmax_tokens='sensitive'", "model.max_tokens"),
-        ("[pro]\nunknown=true", "pro: unknown field"),
+        ("[pro]\nunknown=true", "pro.unknown: unknown field"),
+        ("[model]\nnmae='sensitive'", "model.nmae: unknown field"),
+        (
+            "[[limits.overrides]]\nuser='2'",
+            "limits.overrides[0].user_daily_usd: missing field",
+        ),
+        ("[guilds.123]\neveryone='sensitive'", "guilds.123.everyone"),
+        (
+            "api_url='http://sensitive.example'",
+            "non-local Fluxer URLs must use https://",
+        ),
+        (
+            "gateway_url='ws://sensitive.example'",
+            "non-local Fluxer URLs must use wss://",
+        ),
         (
             "[[limits.overrides]]\nuser='no'\nuser_daily_usd=3",
             "limits.overrides[0].user",
@@ -552,7 +566,7 @@ fn endpoints_and_diagnostics_reject_unsafe_values() {
         "gateway_url='ws://remote.example'",
         "[guilds.sensitive]\neveryone=true",
         "[prices.sensitive]\ninput='sensitive'",
-        "sensitive=true",
+        "typo='sensitive'",
     ] {
         let err = Settings::parse(&format!("owner_id='1'\n{raw}"), Path::new("."))
             .err()
@@ -584,6 +598,12 @@ fn release_verifies_before_publishing_and_rejects_bad_digests() {
     let workflow = include_str!("../../../.github/workflows/release.yml");
     assert!(workflow.contains("uses: ./.github/workflows/ci.yml"));
     assert!(workflow.contains("native:\n    needs: verify"));
+    assert!(workflow.contains("arch: [amd64, arm64]"));
+    assert!(workflow.contains("image: [clanker, clanker-matrix]"));
+    assert!(workflow.contains("matrix.arch }}.spdx.json"));
+    assert!(
+        include_str!("../../../docs/deploy.md").contains("four SPDX software bills of materials")
+    );
     let script = workflow
         .split("      - id: index\n        run: |\n")
         .nth(1)

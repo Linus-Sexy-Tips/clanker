@@ -662,20 +662,115 @@ fn malformed_blocks_and_excessive_arguments_fail_cleanly() {
     );
 }
 #[tokio::test]
-async fn large_unfinished_line_stops_without_retry() {
+async fn oversized_response_stops_without_retry() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let job = tokio::spawn(async move {
+        let (mut io, _) = listener.accept().await.unwrap();
+        let _ = io.read(&mut [0; 4096]).await.unwrap();
+        io.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                48 * 1024 * 1024 + 1
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    });
     let s = settings();
-    let t = s.tier(false, None);
-    let (url, job) = http::serve(vec![(200, "x".repeat(1024 * 1024 + 1))]).await;
     let result = client(url, "anthropic")
         .run(
             &s.config,
-            &t,
+            &s.tier(false, None),
             &mut chain(),
             &Ledger::default(),
             &watch::channel(Frame::default()).0,
         )
         .await;
-    assert!(matches!(result, Outcome::Notice(_)));
+    assert!(matches!(result, Outcome::Notice(note) if note.contains("size limit")));
+    job.await.unwrap();
+}
+#[tokio::test]
+async fn native_pdf_fits_in_a_single_sse_line() {
+    let data = "a".repeat(2 * 1024 * 1024);
+    let block = json!({"type":"web_fetch_tool_result","tool_use_id":"fetch",
+        "content":{"type":"web_fetch_result","content":{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":data}}}});
+    let (url, job) = http::serve(vec![(200, events(block.clone(), "end_turn", json!({})))]).await;
+    let mut state = Stream::default();
+    read(
+        crate::http().unwrap().get(url).send().await.unwrap(),
+        false,
+        &mut state,
+        "",
+        &watch::channel(Frame::default()).0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.blocks, [block]);
+    job.await.unwrap();
+}
+#[test]
+fn full_length_token_stream_fits_both_budgets() {
+    let chunk = json!({"id":"chatcmpl-1234567890","object":"chat.completion.chunk","model":"deepseek-v4.1-flash",
+        "choices":[{"index":0,"delta":{"reasoning_content":"word"},"finish_reason":null}]});
+    let line = format!("data: {chunk}\r\n\r\n");
+    assert!(line.len() * 128_000 <= RESPONSE_BYTES);
+    let mut state = Stream::default();
+    for _ in 0..128_000 {
+        state.line(&line, true).unwrap();
+    }
+}
+#[tokio::test]
+async fn native_status_bypasses_text_throttle() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, mut rx) = watch::channel(Frame::default());
+    let job = tokio::spawn(async move {
+        let (mut io, _) = listener.accept().await.unwrap();
+        let _ = io.read(&mut [0; 4096]).await.unwrap();
+        io.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let blocks = [
+            (json!({"type":"text","text":"Looking"}), ""),
+            (
+                json!({"type":"server_tool_use","name":"web_search","input":{"query":"query"}}),
+                "searching",
+            ),
+            (
+                json!({"type":"server_tool_use","name":"web_fetch","input":{"url":"https://example.org"}}),
+                "reading",
+            ),
+        ];
+        for (index, (block, expected)) in blocks.into_iter().enumerate() {
+            let start = json!({"type":"content_block_start","index":index,"content_block":block});
+            let stop = json!({"type":"content_block_stop","index":index});
+            io.write_all(format!("data: {start}\n\ndata: {stop}\n\n").as_bytes())
+                .await
+                .unwrap();
+            let frame = tokio::time::timeout(
+                Duration::from_secs(2),
+                rx.wait_for(|f| f.text == "Looking" && f.status.contains(expected)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(frame.status.contains(expected));
+        }
+        io.write_all(b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\ndata: {\"type\":\"message_stop\"}\n").await.unwrap();
+    });
+    read(
+        crate::http().unwrap().get(url).send().await.unwrap(),
+        false,
+        &mut Stream::default(),
+        "",
+        &tx,
+    )
+    .await
+    .unwrap();
     job.await.unwrap();
 }
 #[tokio::test]
@@ -691,7 +786,7 @@ async fn continuation_checks_request_budget_and_remaining_native_tools() {
         let mut responses = vec![(
             200,
             events(
-                json!({"type":"server_tool_use","name":"web_search","id":"a"}),
+                json!({"type":"web_search_tool_result","tool_use_id":"a","content":[]}),
                 "pause_turn",
                 json!({"server_tool_use":{"web_search_requests":1}}),
             ),
@@ -768,4 +863,104 @@ async fn persistent_history_overflow_sends_too_long_notice() {
     engine.run(&p, turn()).await.unwrap();
     assert_eq!(*p.builds.lock().unwrap(), [true, false]);
     assert!(p.replies.lock().unwrap()[0].contains("too long"));
+}
+
+#[tokio::test]
+async fn paused_fetch_stays_available_until_result_arrives() {
+    let mut s = settings();
+    s.config.tools.provider = "anthropic".into();
+    let mut t = s.tier(false, None);
+    t.fetches = 1;
+    let (url, job) = http::serve(vec![
+        (
+            200,
+            events(
+                json!({"type":"server_tool_use","name":"web_fetch","id":"a"}),
+                "pause_turn",
+                json!({}),
+            ),
+        ),
+        (
+            200,
+            events(
+                json!({"type":"web_fetch_tool_result","tool_use_id":"a","content":[]}),
+                "pause_turn",
+                json!({}),
+            ),
+        ),
+        (
+            200,
+            events(
+                json!({"type":"text","text":"answer"}),
+                "end_turn",
+                json!({}),
+            ),
+        ),
+    ])
+    .await;
+    let result = client(url, "anthropic")
+        .run(
+            &s.config,
+            &t,
+            &mut chain(),
+            &Ledger::default(),
+            &watch::channel(Frame::default()).0,
+        )
+        .await;
+    assert!(matches!(result, Outcome::Answer(_, true)));
+    let requests = job.await.unwrap();
+    let fetch = |i: usize| {
+        crate::array(&http::body(&requests[i])["tools"])
+            .iter()
+            .find(|v| v["name"] == "web_fetch")
+            .map(|v| v["max_uses"].clone())
+    };
+    assert_eq!(fetch(1), Some(json!(1)));
+    assert_eq!(fetch(2), None);
+}
+
+#[tokio::test]
+async fn ledger_read_failure_warns_before_history_or_spending() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger");
+    let db = crate::store::Store::open(&path).unwrap();
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch("DROP TABLE usage")
+        .unwrap();
+    let engine = crate::engine::Engine::new(settings(), db, client("unused".into(), "anthropic"));
+    let p = PlatformProbe::default();
+    assert!(engine.run(&p, turn()).await.is_err());
+    assert!(p.builds.lock().unwrap().is_empty());
+    assert!(p.replies.lock().unwrap()[0].contains("couldn't check the spending limit"));
+}
+
+#[tokio::test]
+async fn blocking_a_text_only_author_evicts_all_their_replays() {
+    let engine = crate::engine::Engine::new(
+        settings(),
+        crate::store::Store::open(":memory:").unwrap(),
+        client("unused".into(), "anthropic"),
+    );
+    let cache = &engine.settings.config.cache;
+    for (author, answer) in [("2", "a"), ("2", "b"), ("3", "c")] {
+        let mut ch = chain();
+        ch.author(author, false);
+        engine
+            .replay
+            .lock()
+            .unwrap()
+            .put(cache, ch, vec![answer.into()], "fp".into());
+    }
+    let mut cmd = turn();
+    cmd.command = Some(crate::commands::Command::Change(
+        "block".into(),
+        "user".into(),
+        "2".into(),
+    ));
+    engine.run(&PlatformProbe::default(), cmd).await.unwrap();
+    let mut replay = engine.replay.lock().unwrap();
+    for key in ["a", "b", "c"] {
+        assert_eq!(replay.get(cache, key, "fp").is_some(), key == "c");
+    }
 }

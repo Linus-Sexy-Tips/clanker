@@ -90,16 +90,28 @@ impl Message {
             None
         }
     }
+    pub fn automated(&self) -> bool {
+        let c = self.content();
+        c["msgtype"] == "m.notice"
+            || c["m.automated"] == true
+            || c["org.matrix.msc1767.automated"] == true
+    }
+    pub fn historical(&self) -> bool {
+        self.regular() || self.content()["msgtype"] == "m.notice" && self.valid_message()
+    }
     pub fn regular(&self) -> bool {
+        self.valid_message()
+            && matches!(
+                string(&self.content()["msgtype"]),
+                "m.text" | "m.emote" | "m.image" | "m.video" | "m.audio" | "m.file"
+            )
+    }
+    fn valid_message(&self) -> bool {
         self.trust != Trust::Rejected
             && self.raw["type"] == "m.room.message"
             && self.raw["unsigned"]["redacted_because"].is_null()
             && self.rel()["rel_type"] != "m.replace"
             && self.content()["m.new_content"].is_null()
-            && matches!(
-                string(&self.content()["msgtype"]),
-                "m.text" | "m.emote" | "m.image" | "m.video" | "m.audio" | "m.file"
-            )
     }
     pub fn thread(&self) -> Option<&str> {
         self.rel()["event_id"]

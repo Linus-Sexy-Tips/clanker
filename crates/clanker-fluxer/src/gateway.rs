@@ -18,6 +18,19 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
+fn socket_config() -> WebSocketConfig {
+    const LIMIT: usize = 8 * 1024 * 1024;
+    WebSocketConfig::default()
+        .max_message_size(Some(LIMIT))
+        .max_frame_size(Some(LIMIT))
+}
+#[test]
+fn large_community_fits_one_bounded_frame() {
+    let cfg = socket_config();
+    assert_eq!(cfg.max_message_size, Some(8 * 1024 * 1024));
+    assert_eq!(cfg.max_frame_size, cfg.max_message_size);
+}
+
 #[derive(Default)]
 struct Session {
     session: String,
@@ -107,17 +120,9 @@ async fn connection(
         );
         url.set_query(Some("v=1&encoding=json"));
         Ok::<_, anyhow::Error>(
-            connect_async_with_config(
-                url.as_str(),
-                Some(
-                    WebSocketConfig::default()
-                        .max_message_size(Some(4 * 1024 * 1024))
-                        .max_frame_size(Some(1024 * 1024)),
-                ),
-                false,
-            )
-            .await?
-            .0,
+            connect_async_with_config(url.as_str(), Some(socket_config()), false)
+                .await?
+                .0,
         )
     };
     let mut ws = tokio::time::timeout_at(*deadline, connect).await??;

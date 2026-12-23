@@ -628,7 +628,7 @@ fn claims_prune_only_expired_rows() {
 fn matrix_config_errors_name_the_field() {
     for (from, to, key) in [
         ("3000", "0", "matrix.edit_interval_ms"),
-        ("stream =", "typo =", "matrix: unknown field"),
+        ("stream =", "typo =", "matrix.typo: unknown field"),
         (OWNER, "no", "matrix.owner"),
     ] {
         let err = config::parse(&EXAMPLE.replace(from, to), Path::new("."))

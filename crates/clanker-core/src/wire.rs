@@ -149,7 +149,6 @@ impl std::fmt::Display for Limit {
 impl std::error::Error for Limit {}
 #[derive(Default)]
 pub struct Budget {
-    pub bytes: usize,
     retained: usize,
     blocks: usize,
     citations: usize,
@@ -221,12 +220,17 @@ impl Stream {
         let v: V = serde_json::from_str(raw)?;
         ensure!(v["error"].is_null(), "stream error");
         // JSON arrays and maps may cost far more than their wire representation.
-        // Charge the whole event, even when only a subset is retained.
-        Budget::charge(
-            &mut self.budget.retained,
-            crate::replay::retained_value(&v).ok_or(Limit)?,
-            256 * 1024 * 1024,
-        )?;
+        // Ordinary token deltas retain strings, not their JSON envelopes.
+        let retained = if nw
+            && v["usage"].is_null()
+            && v["choices"][0]["delta"]["tool_calls"].is_null()
+            || !nw && v["type"] == "content_block_delta" && v["delta"]["type"] != "citations_delta"
+        {
+            raw.len()
+        } else {
+            crate::replay::retained_value(&v).ok_or(Limit)?
+        };
+        Budget::charge(&mut self.budget.retained, retained, 256 * 1024 * 1024)?;
         if nw {
             self.merge(&v["usage"]);
             let choice = &v["choices"][0];
@@ -339,6 +343,8 @@ impl Stream {
                             "input".into(),
                             serde_json::from_str(&s).unwrap_or(json!({})),
                         );
+                }
+                if let Some(b) = self.blocks.get(i) {
                     self.status = status(b);
                 }
             }

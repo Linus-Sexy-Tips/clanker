@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use clanker_core::{
     commands::Command,
-    engine::{Engine, Platform, Turn},
+    engine::{Engine, Turn},
     now,
     store::Policy,
 };
@@ -238,15 +238,6 @@ impl App {
         if p.allowed(c, user, None, &[]) && self.allowed(room, user, true).await? {
             return Ok(Some(true));
         }
-        if self
-            .db
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .peer(room.room_id().as_str())?
-            .is_some()
-        {
-            return Ok(None);
-        }
         if self.allowed(room, user, false).await? {
             return Ok(Some(false));
         }
@@ -414,7 +405,7 @@ impl App {
         }
         if !job.trusted {
             if self.engine.due(format!("trust:{}", job.turn.channel), 60) {
-                job.reply.finish("Use a verified, cross-signed device in an encrypted room for this request.",true).await?;
+                job.reply.refuse_unverified().await?;
             }
             return Ok(());
         }
@@ -702,9 +693,7 @@ impl App {
                                     if generation != reply.generation {
                                         return;
                                     }
-                                    let _ = reply
-                                        .finish("This room requires a cross-signed device.", true)
-                                        .await;
+                                    let _ = reply.refuse_unverified().await;
                                 });
                             }
                             continue;

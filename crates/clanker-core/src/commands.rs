@@ -116,6 +116,7 @@ pub struct Answer {
     pub text: String,
     pub audit: bool,
     pub presence: Option<String>,
+    pub blocked: Option<String>,
 }
 pub fn execute(
     s: &Settings,
@@ -137,12 +138,14 @@ pub fn execute(
         text: String::new(),
         audit: false,
         presence: None,
+        blocked: None,
     };
     let reply = |text: &str| {
         Ok(Answer {
             text: text.into(),
             audit: false,
             presence: None,
+            blocked: None,
         })
     };
     let cap = |n| {
@@ -230,6 +233,9 @@ pub fn execute(
                 return reply("The pro tier is disabled.");
             }
             db.change(&op, &k, &id)?;
+            if op == "block" {
+                answer.blocked = Some(id.clone());
+            }
             answer.audit = !owner;
             let result = match op.as_str() {
                 "grant" => "granted access",

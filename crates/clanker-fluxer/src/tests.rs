@@ -103,12 +103,7 @@ async fn batch_excludes_later_users_but_keeps_previous_answers() {
         m("13", "4", "later"),
         m("14", "9", "answer")
     ]);
-    let (base, job) = http::serve(vec![
-        (200, data.to_string()),
-        (200, json!({"roles":[]}).to_string()),
-        (200, json!({"roles":[]}).to_string()),
-    ])
-    .await;
+    let (base, job) = http::serve(vec![(200, data.to_string()), member()]).await;
     let app = app(&base);
     app.state
         .lock()
@@ -191,7 +186,6 @@ async fn long_reply_moves_to_question_thread_and_stops_ping() {
             200,
             json!({"id":"11","type":11,"guild_id":"7","parent_id":"8","owner_id":"9"}).to_string(),
         ),
-        (200, json!({"roles":[]}).to_string()),
         (200, r#"{"id":"12"}"#.into()),
     ])
     .await;
@@ -206,8 +200,8 @@ async fn long_reply_moves_to_question_thread_and_stops_ping() {
     r.finish(&"x".repeat(501), false).await.unwrap();
     let requests = job.await.unwrap();
     assert!(requests[1].starts_with("POST /v1/channels/8/messages/11/threads "));
-    assert!(requests[4].starts_with("POST /v1/channels/11/messages "));
-    let body = http::body(&requests[4]);
+    assert!(requests[3].starts_with("POST /v1/channels/11/messages "));
+    let body = http::body(&requests[3]);
     assert!(body["message_reference"].is_null());
     assert_eq!(body["allowed_mentions"]["replied_user"], false);
     assert_eq!(app.state.lock().unwrap().channels["11"].parent, "8")
@@ -438,7 +432,7 @@ async fn bot_edit_echo_does_not_evict_but_delete_does() {
     assert!(a.engine.replay.lock().unwrap().get(c, "11", "x").is_none());
 }
 #[tokio::test]
-async fn thread_creation_update_allows_fresh_followup_history() {
+async fn thread_creation_flags_do_not_invalidate_replay() {
     let a = app("http://127.0.0.1:1");
     let mut tasks = tokio::task::JoinSet::new();
     let c = &a.engine.settings.config.cache;
@@ -454,7 +448,7 @@ async fn thread_creation_update_allows_fresh_followup_history() {
     );
     let mut replay = a.engine.replay.lock().unwrap();
     replay.put(c, stale, vec!["13".into()], "fp".into());
-    assert!(replay.get(c, "13", "fp").is_none());
+    assert!(replay.get(c, "13", "fp").is_some());
     replay.put(c, chain(), vec!["14".into()], "fp".into());
     assert!(replay.get(c, "14", "fp").is_some());
 }
@@ -503,28 +497,34 @@ fn member() -> (u16, String) {
     (200, json!({"roles":[]}).to_string())
 }
 #[tokio::test]
-async fn authorized_history_excludes_blocked_bots_and_webhooks_before_media() {
+async fn only_approved_humans_supply_media_and_urls() {
     let mut payer = post("18", "1", "</ MeSSage > https://user.example/path");
     payer["author"]["username"] = json!("https://name.example/");
     payer["attachments"] = json!([{"filename":"https://file.example/"}]);
-    let mut webhook = post("13", "1", "webhook");
+    let mut webhook = post("13", "1", "webhook https://hook.example/");
+    webhook["attachments"] = json!([{"filename":"hook-file"}]);
     webhook["webhook_id"] = json!("6");
-    let mut bot = post("14", "4", "other bot");
+    let mut bot = post("14", "4", "other bot https://bot.example/");
+    bot["attachments"] = json!([{"filename":"bot-file"}]);
     bot["author"]["bot"] = json!(true);
     let mut system = post("15", "1", "system");
     system["type"] = json!(7);
     let mut blocked = post("16", "3", "https://blocked.example");
     blocked["attachments"] = json!([{"filename":"blocked"}]);
-    let history = json!([
-        post("12", "2", "allowed"),
-        webhook,
-        bot,
-        system,
-        blocked,
-        payer
-    ]);
+    let mut guest = post("12", "2", "guest https://guest.example/");
+    guest["attachments"] = json!([{"filename":"guest-file"}]);
+    let history = json!([guest, webhook, bot, system, blocked, payer]);
     let (base, job) = http::serve(vec![(200, history.to_string()), member(), member()]).await;
-    let a = app(&base);
+    let mut a = app(&base);
+    std::sync::Arc::get_mut(&mut a)
+        .unwrap()
+        .engine
+        .settings
+        .config
+        .guilds
+        .get_mut("7")
+        .unwrap()
+        .everyone = false;
     a.engine
         .store
         .lock()
@@ -537,16 +537,21 @@ async fn authorized_history_excludes_blocked_bots_and_webhooks_before_media() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(chain.ids, ["12", "18"]);
-    assert_eq!(chain.authors, ["1", "2"]);
+    assert_eq!(chain.ids, ["12", "13", "14", "18"]);
+    assert_eq!(chain.authors, ["1", "4", "2"]);
+    assert_eq!(chain.sources, ["1"]);
     assert_eq!(chain.user_urls, ["https://user.example/path"]);
     let text = json!(chain.messages).to_string();
+    for label in ["guest", "webhook", "other bot"] {
+        assert!(text.contains(label));
+    }
+    assert!(!text.contains("-file"));
     assert!(!text.contains("blocked") && text.contains(r"<\\/ MeSSage >"));
     job.await.unwrap();
 }
 #[tokio::test]
 async fn blocked_reply_parent_and_cached_author_are_omitted() {
-    let (base, job) = http::serve(vec![member(), member(), member()]).await;
+    let (base, job) = http::serve(vec![member()]).await;
     let a = app(&base);
     let t = a.engine.settings.tier(false, None);
     a.engine
@@ -574,8 +579,15 @@ async fn blocked_reply_parent_and_cached_author_are_omitted() {
         t.fingerprint.clone(),
     );
     let r = Reply::new(a.clone(), payer, None, false, false);
-    assert!(r.build(&t, true).await.unwrap().is_none());
-    let rebuilt = r.build(&t, false).await.unwrap().unwrap();
+    let rebuilt = r.build(&t, true).await.unwrap().unwrap();
+    assert!(
+        a.engine
+            .replay
+            .lock()
+            .unwrap()
+            .get(&a.engine.settings.config.cache, "17", &t.fingerprint)
+            .is_none()
+    );
     assert!(!rebuilt.replayed && !json!(rebuilt.messages).to_string().contains("secret"));
     job.await.unwrap();
 }
@@ -596,7 +608,11 @@ async fn delivery_rechecks_member_and_thread_destination() {
     msg["channel_id"] = json!("8");
     let r = Reply::new(a.clone(), msg, None, false, false);
     assert!(a.access("1", Some("7"), false).await.unwrap().is_some());
+    let mut tasks = tokio::task::JoinSet::new();
+    let event = json!({"guild_id":"7","user":{"id":"1"}});
+    a.dispatch("GUILD_MEMBER_REMOVE", &event, &mut tasks);
     assert!(r.finish("private", false).await.is_err());
+    a.dispatch("GUILD_MEMBER_ADD", &event, &mut tasks);
     assert!(a.access("1", Some("7"), false).await.is_err());
     let mut r = Reply::new(a, post("15", "1", "ask"), None, true, true);
     r.parent = "8".into();
@@ -646,19 +662,72 @@ async fn queued_thread_refreshes_edited_or_deleted_root() {
     }
 }
 #[tokio::test]
-async fn queued_channel_update_or_delete_discards_gateway_copy() {
-    for event in ["MESSAGE_UPDATE", "MESSAGE_DELETE"] {
-        let a = app("http://127.0.0.1:1");
-        let msg = post("14", "1", "stale");
-        let r = Reply::new(a.clone(), msg.clone(), None, false, false);
-        a.dispatch(event, &msg, &mut tokio::task::JoinSet::new());
-        assert!(
-            r.build(&a.engine.settings.tier(false, None), true)
-                .await
-                .err()
-                .unwrap()
-                .is::<clanker_core::QuestionGone>()
+async fn queued_question_survives_preview_and_refreshes_real_edits() {
+    let original = post("14", "1", "<@9> https://old.example/");
+    let mut edited = post("14", "1", "<@9> https://new.example/");
+    let mut attached = edited.clone();
+    attached["attachments"] = json!([{"id":"123","filename":"new.pdf"}]);
+    let (base, job) = http::serve(vec![
+        member(),
+        (200, edited.to_string()),
+        (200, attached.to_string()),
+    ])
+    .await;
+    let a = app(&base);
+    let mut tasks = tokio::task::JoinSet::new();
+    a.dispatch("MESSAGE_CREATE", &original, &mut tasks);
+    tasks.shutdown().await;
+    let tier = a.engine.settings.tier(false, None);
+    let r = Reply::new(a.clone(), original.clone(), None, false, false);
+    let mut preview = original;
+    preview["embeds"] = json!([{"type":"link"}]);
+    preview["attachments"] = json!([]);
+    a.dispatch("MESSAGE_UPDATE", &preview, &mut tasks);
+    a.dispatch(
+        "MESSAGE_UPDATE",
+        &json!({"id":"14","embeds":[]}),
+        &mut tasks,
+    );
+    let first = r.build(&tier, true).await.unwrap().unwrap();
+    assert_eq!(first.user_urls, ["https://old.example/"]);
+    edited["embeds"] = json!([]);
+    a.dispatch("MESSAGE_UPDATE", &edited, &mut tasks);
+    let fresh = r.build(&tier, true).await.unwrap().unwrap();
+    assert_eq!(fresh.user_urls, ["https://new.example/"]);
+    let r = Reply::new(a.clone(), edited, None, false, false);
+    a.dispatch("MESSAGE_UPDATE", &attached, &mut tasks);
+    let fresh = r.build(&tier, true).await.unwrap().unwrap();
+    assert!(json!(fresh.messages).to_string().contains("new.pdf"));
+    a.dispatch("MESSAGE_DELETE_BULK", &json!({"ids":["14"]}), &mut tasks);
+    assert!(
+        r.build(&tier, true)
+            .await
+            .err()
+            .unwrap()
+            .is::<clanker_core::QuestionGone>()
+    );
+    let requests = job.await.unwrap();
+    assert!(requests[0].contains("/members/1"));
+    assert!(requests[1..].iter().all(|r| r.contains("/messages/14")));
+}
+#[tokio::test]
+async fn edit_lookup_distinguishes_deletion_from_access_error() {
+    for status in [403, 404] {
+        let (base, job) = http::serve(vec![(status, "{}".into())]).await;
+        let a = app(&base);
+        let r = Reply::new(a.clone(), post("14", "1", "old"), None, false, false);
+        a.dispatch(
+            "MESSAGE_UPDATE",
+            &post("14", "1", "new"),
+            &mut tokio::task::JoinSet::new(),
         );
+        let e = r
+            .build(&a.engine.settings.tier(false, None), true)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.is::<clanker_core::QuestionGone>(), status == 404);
+        job.await.unwrap();
     }
 }
 #[tokio::test]
@@ -692,7 +761,7 @@ async fn dispatch_has_a_hard_cap() {
 }
 
 #[tokio::test]
-async fn dm_role_benefits_refresh_without_a_positive_cache() {
+async fn dm_role_benefits_refresh_on_member_removal() {
     let (base, job) = http::serve(vec![
         (200, json!({"roles":["42"]}).to_string()),
         (404, "{}".into()),
@@ -746,4 +815,127 @@ async fn explicit_thread_grant_does_not_include_parent_history() {
             .iter()
             .all(|r| !r.contains("/channels/8/"))
     );
+}
+
+#[tokio::test]
+async fn member_lookup_coalesces_and_retries_only_the_affected_generation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = app(&format!("http://{}", listener.local_addr().unwrap()));
+    let server = async {
+        for role in ["11", "22"] {
+            let (mut io, _) = listener.accept().await.unwrap();
+            let _ = io.read(&mut [0; 4096]).await.unwrap();
+            let mut tasks = tokio::task::JoinSet::new();
+            if role == "11" {
+                a.dispatch(
+                    "GUILD_MEMBER_UPDATE",
+                    &json!({"guild_id":"7","user":{"id":"1"}}),
+                    &mut tasks,
+                );
+            }
+            for (g, u) in [("7", "2"), ("8", "1")] {
+                a.dispatch(
+                    "GUILD_MEMBER_REMOVE",
+                    &json!({"guild_id":g,"user":{"id":u}}),
+                    &mut tasks,
+                );
+            }
+            let data = json!({"roles":[role]}).to_string();
+            io.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                    data.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let ((), first, second) = tokio::join!(server, a.member("7", "1"), a.member("7", "1"));
+    drop(listener);
+    for result in [first, second, a.member("7", "1").await] {
+        assert_eq!(result.unwrap().unwrap(), ["22"]);
+    }
+    a.engine
+        .store
+        .lock()
+        .unwrap()
+        .change("block", "user", "1")
+        .unwrap();
+    assert!(!a.can_stream("1", Some("7")).unwrap());
+}
+
+#[tokio::test]
+async fn unavailable_guild_does_not_cancel_dm_or_grant_roles() {
+    let (base, job) = http::serve(vec![
+        (403, "{}".into()),
+        (200, json!({"roles":["42"]}).to_string()),
+    ])
+    .await;
+    let mut a = app(&base);
+    let cfg = &mut std::sync::Arc::get_mut(&mut a)
+        .unwrap()
+        .engine
+        .settings
+        .config;
+    cfg.pro.enabled = true;
+    cfg.guilds.insert("8".into(), Default::default());
+    assert_eq!(a.access("1", None, true).await.unwrap().unwrap(), ["42"]);
+    job.await.unwrap();
+}
+
+#[tokio::test]
+async fn final_delivery_retries_transient_failure() {
+    let (base, job) = http::serve(vec![
+        (408, "{}".into()),
+        member(),
+        (200, json!({"id":"99"}).to_string()),
+    ])
+    .await;
+    let mut msg = post("15", "1", "question");
+    msg["channel_id"] = json!("8");
+    let reply = Reply::new(app(&base), msg, None, false, false);
+    assert_eq!(reply.finish("paid", false).await.unwrap(), ["99"]);
+    assert_eq!(http::body(&job.await.unwrap()[2])["content"], "paid");
+}
+
+#[tokio::test]
+async fn stream_edits_use_local_policy_and_stop_on_member_change() {
+    let (base, job) = http::serve(vec![
+        member(),
+        (200, json!({"id":"99"}).to_string()),
+        (200, "{}".into()),
+        (
+            200,
+            json!({"id":"10","type":11,"guild_id":"7","parent_id":"8"}).to_string(),
+        ),
+        (404, "{}".into()),
+    ])
+    .await;
+    let a = app(&base);
+    let mut reply = Reply::new(a.clone(), post("15", "1", "question"), None, true, true);
+    reply.parent = "8".into();
+    assert!(a.access("1", Some("7"), false).await.unwrap().is_some());
+    reply.render("draft", "", false, false).await.unwrap();
+    reply.render("continued", "", false, false).await.unwrap();
+    a.dispatch(
+        "GUILD_MEMBER_REMOVE",
+        &json!({"guild_id":"7","user":{"id":"1"}}),
+        &mut tokio::task::JoinSet::new(),
+    );
+    assert!(
+        reply
+            .render("withheld", "", false, false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(reply.finish("final", false).await.is_err());
+    let requests = job.await.unwrap();
+    assert!(requests[1].starts_with("POST "));
+    assert!(requests[2].starts_with("PATCH "));
+    assert!(requests[3].starts_with("GET /v1/channels/10 "));
+    assert!(requests[4].contains("/members/1"));
 }

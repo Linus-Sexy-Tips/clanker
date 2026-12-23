@@ -18,7 +18,6 @@ fn snowflake(v: &V) -> u128 {
 fn regular(m: &V) -> bool {
     matches!(m["type"].as_u64(), Some(0 | 19))
         && m["author"]["system"] != true
-        && m["webhook_id"].is_null()
         && m["message_reference"]["type"] != 1
         && id(string(&m["author"]["id"]))
 }
@@ -162,15 +161,15 @@ impl Reply {
             self.app.label(&self.msg, "%A, %Y-%m-%d")
         )
     }
-    async fn user(&self, m: &V, chain: &mut Chain) -> Vec<V> {
+    async fn user(&self, m: &V, chain: &mut Chain, source: bool) -> Vec<V> {
         let c = &self.app.engine.settings.config;
         let author = string(&m["author"]["id"]);
-        if !chain.authors.iter().any(|a| a == author) {
-            chain.authors.push(author.into());
+        chain.author(author, source);
+        if source {
+            chain
+                .user_urls
+                .extend(clanker_core::exa::user_urls(string(&m["content"])));
         }
-        chain
-            .user_urls
-            .extend(clanker_core::exa::user_urls(string(&m["content"])));
         let text = self.app.resolve(m, string(&self.msg["guild_id"]));
         let mut label = format!(
             "[{} · {}]",
@@ -181,7 +180,12 @@ impl Reply {
             label += &format!("\n<message>\n{text}\n</message>")
         }
         let mut blocks = vec![];
-        for a in array(&m["attachments"]) {
+        let attachments = if source {
+            array(&m["attachments"])
+        } else {
+            &[]
+        };
+        for a in attachments {
             if chain.images < c.context.max_images
                 && let Ok((image, tokens)) =
                     media::image(&c.api_url, a, c.context.max_images, c.allow_private_media).await
@@ -201,7 +205,7 @@ impl Reply {
                 )
             }
         }
-        if text.trim().is_empty() && array(&m["attachments"]).is_empty() {
+        if text.trim().is_empty() && attachments.is_empty() {
             label += "\n(no text)"
         }
         chain.tokens += label.len().div_ceil(2);
@@ -210,22 +214,64 @@ impl Reply {
     }
     async fn parents(&self, n: usize) -> Result<Option<Vec<V>>> {
         let mut list = vec![self.msg.clone()];
+        let mut read_at = self.read_at;
         let ch = string(&self.msg["channel_id"]);
-        if !self.batch
-            && self
+        if !self.batch {
+            let mid = string(&self.msg["id"]);
+            for _ in 0..3 {
+                let edited = {
+                    let cache = self
+                        .app
+                        .engine
+                        .replay
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cache.deleted(mid) {
+                        anyhow::bail!(clanker_core::QuestionGone);
+                    }
+                    cache.changed_since(mid, read_at)
+                };
+                if !edited {
+                    break;
+                }
+                read_at = std::time::Instant::now();
+                let fresh = match self
+                    .app
+                    .rest
+                    .get(&format!("/channels/{ch}/messages/{mid}"))
+                    .await
+                {
+                    Err(e) if e.downcast_ref::<Error>().is_some_and(|e| e.0 == 404) => {
+                        anyhow::bail!(clanker_core::QuestionGone)
+                    }
+                    other => other?,
+                };
+                ensure!(
+                    fresh["id"] == mid
+                        && fresh["channel_id"] == ch
+                        && fresh["author"]["id"] == self.msg["author"]["id"],
+                    "mismatched question"
+                );
+                list[0] = fresh;
+            }
+            let cache = self
                 .app
                 .engine
                 .replay
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .changed_since(string(&self.msg["id"]), self.read_at)
-        {
-            anyhow::bail!(clanker_core::QuestionGone);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.deleted(mid) {
+                anyhow::bail!(clanker_core::QuestionGone);
+            }
+            ensure!(
+                !cache.changed_since(mid, read_at),
+                "question still being edited"
+            );
         }
         if self.batch {
             let mut history = self.app.messages(ch, n + 1, false).await?;
             let full = history.len() > n;
-            history.retain(regular);
+            history.retain(|m| m["id"] == self.msg["id"] || regular(m));
             let Some(idx) = history.iter().position(|m| m["id"] == self.msg["id"]) else {
                 // Newer posts can push a question off a full page without deleting it.
                 if full {
@@ -306,7 +352,12 @@ impl Reply {
             return Ok(None);
         }
         let guild = self.msg["guild_id"].as_str();
-        let mut authorized = HashSet::new();
+        let policy = app
+            .engine
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .policy(c)?;
         let mut seen = HashSet::new();
         let mut items = vec![];
         let mut anchor = replay;
@@ -321,21 +372,27 @@ impl Reply {
                 break;
             }
             root = key.into();
-            let assistant = m["author"]["id"] == app.bot;
             let author = string(&m["author"]["id"]);
+            let assistant = author == app.bot && m["webhook_id"].is_null();
+            let human = !assistant && m["author"]["bot"] != true && m["webhook_id"].is_null();
             let eligible = regular(m)
-                && (assistant || m["author"]["bot"] != true)
-                && (m["guild_id"].is_null() || m["guild_id"].as_str() == guild)
-                && (assistant
-                    || authorized.contains(author)
-                    || (app.access(author, guild, false).await?.is_some()
-                        && authorized.insert(author.to_owned())));
+                && !policy.blocked.contains(author)
+                && (m["guild_id"].is_null() || m["guild_id"].as_str() == guild);
+            if i == 1 {
+                ensure!(
+                    eligible && human && app.access(author, guild, false).await?.is_some(),
+                    "payer unavailable"
+                );
+            }
             if !eligible {
-                if i == 1 {
-                    anyhow::bail!(clanker_core::QuestionGone)
-                }
                 continue;
             }
+            // Text-only parents need no membership request. A failed lookup
+            // can only withhold media and URL permissions.
+            let source = human
+                && (!array(&m["attachments"]).is_empty()
+                    || !clanker_core::exa::user_urls(string(&m["content"])).is_empty())
+                && (i == 1 || matches!(app.access(author, guild, false).await, Ok(Some(_))));
             if !app
                 .engine
                 .notices
@@ -345,17 +402,12 @@ impl Reply {
             {
                 if assistant && anchor {
                     anchor = false;
-                    let hit = app
-                        .engine
-                        .replay
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(&c.cache, key, &t.fingerprint);
+                    let hit = app.engine.replay_for(key, &t.fingerprint)?;
                     if let Some(entry) = hit
                         && entry.ids.len() + items.len() <= limit
                         && entry.tokens < t.chain
                     {
-                        for author in &entry.authors {
+                        for author in &entry.sources {
                             if app.access(author, guild, false).await?.is_none() {
                                 return Ok(None);
                             }
@@ -396,15 +448,15 @@ impl Reply {
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .contains_key(string(&v["id"]))
                         })
-                        .take_while(|v| v["author"]["id"] == app.bot)
+                        .take_while(|v| v["author"]["id"] == app.bot && v["webhook_id"].is_null())
                         .collect();
                     if parts.is_empty() {
                         parts.push(json!({"id":key,"content":"[The full answer was in a thread that is no longer available.]"}))
                     }
-                    items.extend(parts.into_iter().rev().map(|v| (true, v)));
+                    items.extend(parts.into_iter().rev().map(|v| (true, false, v)));
                 }
                 if !pointer {
-                    items.push((assistant, m.clone()))
+                    items.push((assistant, source, m.clone()))
                 }
                 if items.len() > limit {
                     return Ok(None);
@@ -438,8 +490,8 @@ impl Reply {
         let max = c.context.max_images;
         let estimates = items
             .iter()
-            .filter(|(bot, _)| !*bot)
-            .flat_map(|(_, m)| array(&m["attachments"]))
+            .filter(|(_, source, _)| *source)
+            .flat_map(|(_, _, m)| array(&m["attachments"]))
             .filter_map(|a| media::estimated(a, max))
             .take(max)
             .collect::<Vec<_>>();
@@ -449,14 +501,14 @@ impl Reply {
             return Ok(None);
         }
         let mut added = vec![];
-        for (assistant, m) in items {
+        for (assistant, source, m) in items {
             let key = string(&m["id"]).to_owned();
             let blocks = if assistant {
                 let text = string(&m["content"]);
                 chain.tokens += text.len().div_ceil(2);
                 vec![json!({"type":"text","text":if text.trim().is_empty(){"(no text)"}else{text}})]
             } else {
-                self.user(&m, &mut chain).await
+                self.user(&m, &mut chain, source).await
             };
             added.push((assistant, blocks, key))
         }

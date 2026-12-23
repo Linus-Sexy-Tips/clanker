@@ -76,6 +76,22 @@ impl Reply {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .generation(self.room.room_id().as_str())?)
     }
+    pub async fn refuse_unverified(&self) -> Result<()> {
+        let lock = self.app.lock(&self.room);
+        let _guard = lock.lock().await;
+        // Only this fixed notice may bypass sender verification.
+        ensure!(
+            self.app
+                .allowed(&self.room, self.msg.sender(), self.dm)
+                .await?
+                && self.current()?,
+            "access changed"
+        );
+        let msg = json!({"msgtype":"m.notice","body":"Use a verified, cross-signed device in an encrypted room for this request."});
+        let sent = self.room.send_raw("m.room.message", msg).await?;
+        self.app.engine.notice(sent.response.event_id.to_string());
+        Ok(())
+    }
     async fn can_send(&self) -> Result<bool> {
         let encrypted = crate::app::encrypted(&self.room).await?;
         Ok(self.msg.trust.permits(

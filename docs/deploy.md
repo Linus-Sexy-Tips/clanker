@@ -4,7 +4,7 @@ Use a separate container, data volume, and config directory for each platform. B
 
 ## Image verification
 
-Choose the amd64 or arm64 image by its multi-architecture digest from the [release](https://github.com/Linus-Sexy-Tips/clanker/releases). The release includes both SPDX software bills of materials. Run its exact verification commands before pulling either image. For example, set `IMAGE` to the full image reference ending in `@sha256:…` and `TAG` to the release tag.
+Choose the amd64 or arm64 image by its multi-architecture digest from the [release](https://github.com/Linus-Sexy-Tips/clanker/releases). The release includes four SPDX software bills of materials, one for each image (Fluxer and Matrix) on each architecture (amd64 and arm64). Run its exact verification commands before pulling either image. For example, set `IMAGE` to the full image reference ending in `@sha256:…` and `TAG` to the release tag.
 
 ```sh
 cosign verify "$IMAGE" --certificate-identity "https://github.com/Linus-Sexy-Tips/clanker/.github/workflows/release.yml@refs/tags/$TAG" --certificate-oidc-issuer https://token.actions.githubusercontent.com

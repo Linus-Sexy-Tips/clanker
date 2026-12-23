@@ -31,8 +31,8 @@ pub struct Frame {
 }
 #[async_trait::async_trait]
 pub trait Billing {
-    async fn authorized(&self) -> bool {
-        true
+    async fn authorized(&self, _authors: &[String]) -> Result<bool> {
+        Ok(true)
     }
     fn stop_reason(&self) -> Option<&'static str>;
     fn deadline(&self) -> Instant {
@@ -181,8 +181,16 @@ impl Providers {
                 if Instant::now() >= deadline {
                     return Outcome::Failed;
                 }
-                if !bill.authorized().await {
-                    return Outcome::AccessChanged;
+                match bill.authorized(&chain.authors).await {
+                    Ok(true) => {}
+                    Ok(false) => return Outcome::AccessChanged,
+                    Err(_) => {
+                        return incomplete(
+                            &mut web,
+                            &text,
+                            "I couldn't check your access. Please try again later.",
+                        );
+                    }
                 }
                 if let Some(reason) = bill.stop_reason() {
                     return incomplete(&mut web, &text, reason);
@@ -286,21 +294,16 @@ impl Providers {
                         },
                     );
                     if c.tools.provider != "exa" {
-                        let used = |name: &str, count: i64| {
-                            (count.max(0) as usize).max(
-                                state
-                                    .blocks
-                                    .iter()
-                                    .filter(|b| b["type"] == "server_tool_use" && b["name"] == name)
-                                    .count(),
-                            )
-                        };
+                        // A pause can split a server tool request from its result.
+                        // Count results, including any for the previous response.
+                        let completed =
+                            |kind: &str| state.blocks.iter().filter(|b| b["type"] == kind).count();
                         remaining.searches = remaining
                             .searches
-                            .saturating_sub(used("web_search", usage.search));
+                            .saturating_sub(completed("web_search_tool_result"));
                         remaining.fetches = remaining
                             .fetches
-                            .saturating_sub(used("web_fetch", usage.fetch));
+                            .saturating_sub(completed("web_fetch_tool_result"));
                     }
                     chain.tokens = chain.tokens.saturating_add(usage.output as usize);
                     let known = usage.cost;
@@ -377,8 +380,16 @@ impl Providers {
                             if Instant::now() >= deadline {
                                 return Outcome::Failed;
                             }
-                            if !bill.authorized().await {
-                                return Outcome::AccessChanged;
+                            match bill.authorized(&chain.authors).await {
+                                Ok(true) => {}
+                                Ok(false) => return Outcome::AccessChanged,
+                                Err(_) => {
+                                    return incomplete(
+                                        &mut web,
+                                        &text,
+                                        "I couldn't check your access. Please try again later.",
+                                    );
+                                }
                             }
                             if let Some(reason) = bill.stop_reason() {
                                 return incomplete(&mut web, &text, reason);
@@ -497,6 +508,7 @@ fn incomplete(web: &mut Web, text: &str, note: &str) -> Outcome {
         Outcome::Answer(web.sources.with_note(text, note), false)
     }
 }
+const RESPONSE_BYTES: usize = 48 * 1024 * 1024;
 async fn read(
     mut response: reqwest::Response,
     nw: bool,
@@ -506,17 +518,18 @@ async fn read(
 ) -> Result<()> {
     let mut buf = Vec::new();
     let mut last = None;
-    let remaining = 16 * 1024 * 1024 - state.budget.bytes;
+    let mut received = 0;
     anyhow::ensure!(
         response
             .content_length()
-            .is_none_or(|n| n <= remaining as u64),
+            .is_none_or(|n| n <= RESPONSE_BYTES as u64),
         wire::Limit
     );
     while let Some(bytes) = response.chunk().await? {
-        wire::Budget::charge(&mut state.budget.bytes, bytes.len(), 16 * 1024 * 1024)?;
+        // Charge the chunk before buffering any part of it. A native PDF
+        // result can occupy nearly the whole response in one SSE line.
+        wire::Budget::charge(&mut received, bytes.len(), RESPONSE_BYTES)?;
         for segment in bytes.split_inclusive(|b| *b == b'\n') {
-            anyhow::ensure!(segment.len() <= 1024 * 1024 - buf.len(), wire::Limit);
             buf.extend_from_slice(segment);
             if segment.ends_with(b"\n") {
                 state.line(std::str::from_utf8(&buf)?.trim_end(), nw)?;
@@ -524,7 +537,8 @@ async fn read(
             }
         }
         if (!state.text.is_empty() || !state.status.is_empty())
-            && last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(250))
+            && (tx.borrow().status != state.status
+                || last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(250)))
         {
             last = Some(Instant::now());
             tx.send_replace(Frame {

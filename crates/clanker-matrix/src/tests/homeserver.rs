@@ -511,3 +511,192 @@ async fn unknown_encryption_lookup_failure_denies_access() -> anyhow::Result<()>
     assert!(app::encrypted(&room).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn first_init_can_correct_device_and_origin_after_failed_whoami() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("matrix");
+    let (_, mut m) = settings();
+    m.homeserver_url = mock(homeserver(Default::default())).await;
+    m.device_id = "TYPO".into();
+    assert!(
+        identity::open_with_credentials(&m, &path, true, "test".into(), "fixture")
+            .await
+            .is_err()
+    );
+    assert!(State::open(&path.join("state.db"), false)?.unbound()?);
+    assert!(!path.join("crypto").exists());
+    m.device_id = "CLANKER".into();
+    m.homeserver_url = mock(homeserver(Default::default())).await;
+    drop(identity::open_with_credentials(&m, &path, true, "test".into(), "fixture").await?);
+    Ok(())
+}
+
+const THIRD: &str = "@third:example.org";
+async fn group_fixture(
+    dir: &std::path::Path,
+    extra: Handler,
+) -> anyhow::Result<(Arc<app::App>, matrix_sdk::Room)> {
+    let base=mock(Arc::new(move |method,path,body| {
+        let members=[OWNER,BOT,THIRD].map(|id|json!({"type":"m.room.member","content":{"membership":"join"},
+            "sender":id,"state_key":id,"event_id":format!("$member{id}"),"origin_server_ts":1}));
+        if path.contains("/v3/sync") {
+            return (200,json!({"next_batch":"b","rooms":{"join":{(ROOM):{"state":{"events":members},"timeline":{"events":[]}}}}}));
+        }
+        if path.contains("/members") {return (200,json!({"chunk":members}));}
+        if path.contains("/keys/upload") {return (200,json!({"one_time_key_counts":{"signed_curve25519":50}}));}
+        if path.contains("/keys/query") {return (200,json!({"device_keys":{}}));}
+        if path.contains("/state/") {return (404,json!({"errcode":"M_NOT_FOUND","error":"absent"}));}
+        extra(method,&percent_encoding::percent_decode_str(path).decode_utf8_lossy(),body)
+    })).await;
+    let app = sync_app(base, dir).await?;
+    app.client.sync_once(Default::default()).await?;
+    let room = app
+        .client
+        .get_room(&matrix_sdk::ruma::RoomId::parse(ROOM)?)
+        .unwrap();
+    app.db.lock().unwrap().joined(ROOM, 0, Some(OWNER))?;
+    Ok((app, room))
+}
+
+#[tokio::test]
+async fn listed_room_with_a_saved_dm_peer_uses_group_rules() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (app, room) = group_fixture(dir.path(), Arc::new(|_, _, _| (404, json!({})))).await?;
+    for sender in [OWNER, THIRD] {
+        let mut msg = message("!clanker help");
+        msg.raw["event_id"] = json!(format!("$question{sender}"));
+        msg.raw["origin_server_ts"] = json!(clanker_core::now());
+        msg.raw["sender"] = json!(sender);
+        let job = app.prepare(&room, msg, 0).await?.unwrap();
+        assert!(!job.reply.dm);
+    }
+    assert!(
+        app.prepare(&room, message("unaddressed"), 0)
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_refusal_only_bypasses_device_trust_for_fixed_notice() -> anyhow::Result<()> {
+    use clanker_core::engine::Platform;
+    let dir = tempfile::tempdir()?;
+    let sent = Arc::new(Mutex::new(vec![]));
+    let log = sent.clone();
+    let (mut app, room) = group_fixture(
+        dir.path(),
+        Arc::new(move |_, path, body| {
+            if path.contains("/send/m.room.message") {
+                log.lock().unwrap().push(body.clone());
+                return (200, json!({"event_id":"$refusal"}));
+            }
+            (404, json!({"errcode":"M_NOT_FOUND","error":"absent"}))
+        }),
+    )
+    .await?;
+    Arc::get_mut(&mut app)
+        .unwrap()
+        .config
+        .e2ee
+        .strict_verification = true;
+    let mut msg = message("unverified");
+    msg.trust = super::Trust::Unknown;
+    let reply = crate::reply::Reply::new(app.clone(), room, msg, false, 0);
+    assert!(reply.finish("private", true).await.is_err());
+    reply.refuse_unverified().await?;
+    app.db.lock().unwrap().left(ROOM)?;
+    assert!(reply.refuse_unverified().await.is_err());
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["msgtype"], "m.notice");
+    assert!(sent[0]["body"].as_str().unwrap().contains("cross-signed"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn history_keeps_final_bot_edit_and_only_grants_human_sources() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut app,room)=group_fixture(dir.path(),Arc::new(|_,path,_| {
+        if let Some((_,id))=path.split_once("/event/") {
+            let (sender,body,kind,parent)=match id {
+                "$draft"=>(BOT,"draft","m.text",Some("$guest")),
+                "$guest"=>(THIRD,"guest https://guest.example/","m.text",Some("$hook")),
+                "$hook"=>(OWNER,"notice https://hook.example/","m.notice",Some("$media")),
+                "$media"=>(THIRD,"guest image","m.image",None),
+                _=>panic!("unknown parent {id}"),
+            };
+            let mut msg=message(body).raw;
+            msg["room_id"]=json!(ROOM);
+            msg["event_id"]=json!(id);
+            msg["sender"]=json!(sender);
+            msg["origin_server_ts"]=json!(10);
+            msg["content"]["msgtype"]=json!(kind);
+            if let Some(id)=parent {msg["content"]["m.relates_to"]=json!({"m.in_reply_to":{"event_id":id}});}
+            return (200,msg);
+        }
+        if let Some((_,rest))=path.split_once("/relations/") {
+            let id=rest.split('/').next().unwrap();
+            let (sender,text)=match id {
+                "$draft"=>(BOT,"final answer"),
+                "$guest"=>(THIRD,"future edit"),
+                _=>return (200,json!({"chunk":[]})),
+            };
+            return (200,json!({"chunk":[{"type":"m.room.message","sender":sender,"event_id":"$edit",
+                "origin_server_ts":30,"content":{"msgtype":"m.text","body":"edited",
+                "m.new_content":{"msgtype":"m.text","body":text},"m.relates_to":{"rel_type":"m.replace","event_id":id}}}]}));
+        }
+        (404,json!({"errcode":"M_NOT_FOUND","error":"absent"}))
+    })).await?;
+    Arc::get_mut(&mut app)
+        .unwrap()
+        .engine
+        .settings
+        .config
+        .guilds
+        .get_mut(ROOM)
+        .unwrap()
+        .everyone = false;
+    let mut msg = message("ask https://payer.example/");
+    msg.raw["origin_server_ts"] = json!(20);
+    msg.raw["content"]["m.relates_to"] = json!({"m.in_reply_to":{"event_id":"$draft"}});
+    let reply = crate::reply::Reply::new(app.clone(), room, msg, false, 0);
+    let tier = app.engine.settings.tier(false, None);
+    let chain = reply.build(&tier, true).await?.unwrap();
+    let text = json!(chain.messages).to_string();
+    assert!(
+        text.contains("final answer") && !text.contains("future edit"),
+        "{text}"
+    );
+    assert!(
+        text.contains("guest.example")
+            && text.contains("hook.example")
+            && !text.contains("[attachment:")
+    );
+    assert_eq!(chain.authors, [THIRD, OWNER]);
+    assert_eq!(chain.user_urls, ["https://payer.example/"]);
+    let cache = &app.engine.settings.config.cache;
+    app.engine.replay.lock().unwrap().put(
+        cache,
+        chain,
+        vec!["$draft".into()],
+        tier.fingerprint.clone(),
+    );
+    app.engine
+        .store
+        .lock()
+        .unwrap()
+        .change("block", "user", THIRD)?;
+    let rebuilt = reply.build(&tier, true).await?.unwrap();
+    assert!(!rebuilt.replayed && !json!(rebuilt.messages).to_string().contains("guest"));
+    assert!(
+        app.engine
+            .replay
+            .lock()
+            .unwrap()
+            .get(cache, "$draft", &tier.fingerprint)
+            .is_none()
+    );
+    Ok(())
+}

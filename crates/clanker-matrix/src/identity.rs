@@ -213,6 +213,19 @@ pub(super) async fn open_with_credentials(
         .context(Startup("cannot create Matrix data directory".into()))?;
     let db =
         State::open(&path, init).context(Startup("cannot open Matrix state database".into()))?;
+    // Validate a new identity before pinning it. For existing or interrupted
+    // bindings, check the pinned origin locally before sending the token.
+    let first = init && db.unbound()?;
+    let http = clanker_core::http()?;
+    if first {
+        ensure!(
+            !crypto.exists(),
+            Permanent("unbound Matrix crypto store".into())
+        );
+        whoami(&http, m, &token)
+            .await
+            .context(Startup("Matrix whoami failed".into()))?;
+    }
     let pending = init && db.initializing(m)?;
     let pinned = if pending { db.pending_key()? } else { None };
     ensure!(
@@ -252,10 +265,11 @@ pub(super) async fn open_with_credentials(
             Permanent("incomplete signing identity".into())
         );
     }
-    let http = clanker_core::http()?;
-    whoami(&http, m, &token)
-        .await
-        .context(Startup("Matrix whoami failed".into()))?;
+    if !first {
+        whoami(&http, m, &token)
+            .await
+            .context(Startup("Matrix whoami failed".into()))?;
+    }
     let mut builder = Client::builder()
         .with_event_cache(false)
         .homeserver_url(&m.homeserver_url)

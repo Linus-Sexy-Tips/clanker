@@ -112,13 +112,27 @@ impl Reply {
         self.app.access(user, guild, benefits).await
     }
     async fn delivery(&self, out: &Output) -> Result<()> {
-        anyhow::ensure!(
-            self.authorized(&out.channel, out.thread, false)
-                .await?
-                .is_some(),
-            "access changed"
-        );
-        Ok(())
+        for attempt in 0..3 {
+            match self.authorized(&out.channel, out.thread, false).await {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => anyhow::bail!("access changed"),
+                Err(e)
+                    if attempt < 2
+                        && e.downcast_ref::<Error>()
+                            .is_some_and(|e| matches!(e.0, 0 | 408 | 429 | 500..=599)) =>
+                {
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+    fn can_stream(&self) -> Result<bool> {
+        self.app.can_stream(
+            string(&self.msg["author"]["id"]),
+            self.msg["guild_id"].as_str(),
+        )
     }
     async fn move_thread(&self, out: &mut Output) {
         out.moving = false;
@@ -165,7 +179,7 @@ impl Reply {
         out.channel = thread.into();
         out.thread = true;
     }
-    async fn render(
+    pub(crate) async fn render(
         &self,
         text: &str,
         status: &str,
@@ -177,6 +191,11 @@ impl Reply {
         if out.moving && !notice && units(clanker_core::render::answer_text(text).trim()) > limit {
             self.delivery(&out).await?;
             self.move_thread(&mut out).await
+        }
+        if finalized {
+            self.delivery(&out).await?;
+        } else if !self.can_stream()? {
+            return Ok(vec![]);
         }
         let mut text = if out.moving && !finalized {
             String::new()
@@ -218,7 +237,6 @@ impl Reply {
                     !out.thread && i == 0 && guild.is_some(),
                 )
             };
-            self.delivery(&out).await?;
             let mut result = send(part).await;
             if edit.is_some()
                 && let Err(e) = &result
@@ -226,14 +244,14 @@ impl Reply {
                     .is_some_and(|e| e.0 == 0 || e.0 >= 500)
             {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                self.delivery(&out).await?;
+                anyhow::ensure!(self.can_stream()?, "access changed");
                 result = send(part).await;
             }
             if let Err(e) = &result
                 && e.downcast_ref::<Error>()
                     .is_some_and(|e| e.1 == "CONTENT_BLOCKED")
             {
-                self.delivery(&out).await?;
+                anyhow::ensure!(self.can_stream()?, "access changed");
                 result = send("_(Part of this reply was blocked by the server's content filter.)_")
                     .await;
             }
@@ -323,7 +341,7 @@ impl Platform for Reply {
                 }
                 _ = tick.tick() => {
                     let output = self.output.lock().await;
-                    if output.ids.is_empty() && self.delivery(&output).await.is_ok() {
+                    if output.ids.is_empty() && self.can_stream().unwrap_or(false) {
                         let path = format!("/channels/{}/typing", output.channel);
                         let _ = self.app.rest.call(Method::POST, &path, V::Null).await;
                     }

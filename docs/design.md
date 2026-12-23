@@ -10,7 +10,7 @@
 
 The bot leaves unlisted communities by default. Each listed community can restrict channels and grant access to everyone or selected roles. Direct user grants apply across listed communities. One-to-one DMs require direct access. Group DMs have a separate switch.
 
-User and bot-role mentions, replies to the bot, and messages in its threads can start turns. The adapter ignores other bots, webhooks, and system events. Replies can notify the asker. Text in an answer cannot trigger user, role, or everyone mentions. Long answers can move into a public thread. The adapter splits replies at 4,000 UTF-16 units and reopens code fences across parts.
+User and bot-role mentions, replies to the bot, and messages in its threads can start turns. Other bots, webhooks, and system events cannot start a turn. Replies can notify the asker. Text in an answer cannot trigger user, role, or everyone mentions. Long answers can move into a public thread. The adapter splits replies at 4,000 UTF-16 units and reopens code fences across parts.
 
 ## Matrix
 
@@ -28,7 +28,7 @@ Blocked users cannot use grants or admin privileges. Commands that change access
 
 ### Delivery
 
-Addressed messages in a room run in order once decrypted. Commands bypass the turn queue. A bounded pool retries missing keys separately. A third active member suspends DM access until the original pair is alone again. Consecutive messages by one payer in a bot thread wait for three seconds of quiet, up to fifteen seconds. History stops at the payer's event. Later posts cannot enter that request. The bot checks access again before generation and delivery.
+Addressed messages in a room run in order once decrypted. Commands bypass the turn queue. A bounded pool retries missing keys separately. A third active member suspends DM access until the original pair is alone again. A listed room still accepts requests under its room policy. Consecutive messages by one payer in a bot thread wait for three seconds of quiet, up to fifteen seconds. History includes other users' messages and edits only up to the payer's event. Clanker uses the final version of its own streamed replies. The bot checks access again before generation and delivery.
 
 A long answer starts a native thread on the question. Replies in existing threads stay there. The first streamed event waits until the thread destination is known. Subsequent updates replace that event. The SDK retries rate-limited sends using the server's delay. Typing lasts thirty seconds and refreshes every fifteen seconds. Public read receipts default to off.
 
@@ -36,7 +36,11 @@ The plain body accompanies Markdown rendered with a fixed set of HTML elements. 
 
 ## Context
 
-The model sees the selected reply chain or thread. Author and time labels separate user messages. Images must be PNG, JPEG, GIF, or WebP, at most 5 MiB each and 8,000 pixels on either axis, with at most 32 million pixels in total. The configured count and context budgets apply to the chain. Other attachments contribute metadata only. Exa can fetch URLs from authorized human text and search results. Generated labels and attachment names do not grant fetch permission.
+The model sees the selected reply chain or thread. Clanker labels each person's text with the author and time. Messages from unapproved users, other bots, and webhooks appear as labelled text only. Clanker skips their attachments and never uses their links to authorize Exa `web_fetch`. On Matrix, notices and messages marked as automated count as bot messages. Matrix device verification still applies.
+
+Clanker excludes blocked authors' text, attachments, and links. A block invalidates cached replies that include the author, even if they only contributed text.
+
+Images must be PNG, JPEG, GIF, or WebP, at most 5 MiB each and 8,000 pixels on either axis, with at most 32 million pixels in total. The configured count and context budgets apply to the chain. Other attachments contribute metadata only. Exa can fetch URLs from authorized human text and search results. Generated labels and attachment names do not grant fetch permission.
 
 Matrix downloads media from the configured homeserver through the authenticated client v1 endpoint. The adapter enforces the byte limit while reading. The SDK decrypts encrypted attachments and checks their ciphertext hashes before the image parser runs.
 

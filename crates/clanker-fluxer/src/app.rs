@@ -12,6 +12,7 @@ use clanker_core::{
 use reqwest::Method;
 use std::{
     collections::{HashMap, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     sync::{Arc, Mutex, atomic::AtomicBool},
 };
 use tokio::{
@@ -29,14 +30,45 @@ pub struct Channel {
     pub kind: u64,
 }
 type Starter = (Instant, Arc<tokio::sync::OnceCell<Option<V>>>);
+type Member = Arc<tokio::sync::OnceCell<(Instant, Option<Vec<String>>)>>;
+const MEMBER_TTL: u64 = 10;
+struct Seen {
+    at: Instant,
+    content: u64,
+    attachments: u64,
+}
+fn digest(value: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
+}
+impl Seen {
+    fn new(m: &V) -> Self {
+        Self {
+            at: Instant::now(),
+            content: digest(string(&m["content"])),
+            attachments: digest(array(&m["attachments"])),
+        }
+    }
+    fn update(&mut self, m: &V) -> bool {
+        let before = (self.content, self.attachments);
+        if m.get("content").is_some() {
+            self.content = digest(string(&m["content"]));
+        }
+        if m.get("attachments").is_some() {
+            self.attachments = digest(array(&m["attachments"]));
+        }
+        before != (self.content, self.attachments)
+    }
+}
 #[derive(Default)]
 pub struct State {
     pub channels: HashMap<String, Channel>,
     starters: HashMap<(String, String), Starter>,
     thread_info: HashMap<String, Arc<tokio::sync::OnceCell<Channel>>>,
     pub guilds: HashMap<String, String>,
-    member_generation: u64,
-    seen: HashMap<String, Instant>,
+    members: HashMap<(String, String), Member>,
+    seen: HashMap<String, Seen>,
     pub inserted: HashMap<String, Vec<(String, Vec<String>)>>,
     batches: HashMap<String, VecDeque<Pending>>,
     leaves: VecDeque<Instant>,
@@ -109,7 +141,7 @@ impl App {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.seen.retain(|_, t| t.elapsed().as_secs() < 600);
+            state.seen.retain(|_, t| t.at.elapsed().as_secs() < 600);
         }
     }
     pub async fn thread_info(&self, ch: &str, guild: &str) -> Result<Channel> {
@@ -295,7 +327,7 @@ impl App {
                     st.starters.clear();
                     st.thread_info.clear();
                     st.guilds.clear();
-                    st.member_generation = st.member_generation.wrapping_add(1);
+                    st.members.clear();
                 }
                 for g in array(&d["guilds"]) {
                     self.leave(g, false, tasks)
@@ -332,7 +364,7 @@ impl App {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 st.guilds.remove(guild);
                 st.channels.retain(|_, c| c.guild != guild);
-                st.member_generation = st.member_generation.wrapping_add(1);
+                st.members.retain(|(g, _), _| g != guild);
             }
             "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => {
                 self.remember(d, string(&d["guild_id"]));
@@ -351,7 +383,8 @@ impl App {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                st.member_generation = st.member_generation.wrapping_add(1);
+                let user = d["user"]["id"].as_str().unwrap_or(string(&d["user_id"]));
+                st.members.remove(&(guild.into(), user.into()));
             }
             "MESSAGE_DELETE" | "MESSAGE_UPDATE" | "MESSAGE_DELETE_BULK" => {
                 if event == "MESSAGE_UPDATE" && d["author"]["id"] == self.bot {
@@ -362,6 +395,12 @@ impl App {
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if event == "MESSAGE_UPDATE"
+                        && (d.get("content").is_none() && d.get("attachments").is_none()
+                            || st.seen.get_mut(key).is_some_and(|seen| !seen.update(d)))
+                    {
+                        return;
+                    }
                     for mid in std::iter::once(key).chain(array(&d["ids"]).iter().map(string)) {
                         let channel = string(&d["channel_id"]);
                         st.starters.retain(|(ch, _), (_, cell)| {
@@ -380,10 +419,14 @@ impl App {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !key.is_empty() {
-                    cache.invalidate(key);
+                    if event == "MESSAGE_UPDATE" {
+                        cache.invalidate(key);
+                    } else {
+                        cache.delete(key);
+                    }
                 }
                 for i in array(&d["ids"]) {
-                    cache.invalidate(string(i))
+                    cache.delete(string(i))
                 }
             }
             "MESSAGE_CREATE" => {
@@ -429,11 +472,10 @@ impl App {
                         .state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if st.seen.len() >= 16384
-                        || st.seen.insert(key.into(), Instant::now()).is_some()
-                    {
+                    if st.seen.len() >= 16384 || st.seen.contains_key(key) {
                         return;
                     }
+                    st.seen.insert(key.into(), Seen::new(d));
                 }
                 let app = self.clone();
                 let msg = d.clone();
@@ -447,33 +489,92 @@ impl App {
             _ => {}
         }
     }
-    // Never reuse a positive membership across a wait. An update during
-    // the REST lookup makes even its response stale.
+    // The cell is the generation for one member. Removing it also invalidates
+    // in-flight responses, including a 404 racing a rejoin.
     pub async fn member(&self, g: &str, user: &str) -> Result<Option<Vec<String>>> {
         ensure!(id(g) && id(user), "invalid member");
-        let generation = || {
-            self.state
+        let key = (g.to_owned(), user.to_owned());
+        for _ in 0..3 {
+            let cell = {
+                let mut st = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if st.members.len() >= 4096 && !st.members.contains_key(&key) {
+                    st.members.retain(|_, v| Arc::strong_count(v) > 1);
+                    ensure!(st.members.len() < 4096, "member lookup capacity");
+                }
+                let entry = st.members.entry(key.clone()).or_default();
+                if entry
+                    .get()
+                    .is_some_and(|(at, _)| at.elapsed().as_secs() >= MEMBER_TTL)
+                {
+                    *entry = Member::default();
+                }
+                entry.clone()
+            };
+            let result = cell
+                .get_or_try_init(|| async {
+                    let roles = match self.rest.get(&format!("/guilds/{g}/members/{user}")).await {
+                        Err(e)
+                            if e.downcast_ref::<crate::rest::Error>()
+                                .is_some_and(|e| e.0 == 404) =>
+                        {
+                            None
+                        }
+                        other => {
+                            let v = other?;
+                            ensure!(
+                                v["roles"].is_array()
+                                    && (v["user"]["id"].is_null() || v["user"]["id"] == user),
+                                "unconfirmed membership"
+                            );
+                            Some(roles(&v["roles"]))
+                        }
+                    };
+                    Ok::<_, anyhow::Error>((Instant::now(), roles))
+                })
+                .await;
+            if self
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .member_generation
-        };
-        let before = generation();
-        let v = match self.rest.get(&format!("/guilds/{g}/members/{user}")).await {
-            Err(e)
-                if e.downcast_ref::<crate::rest::Error>()
-                    .is_some_and(|e| e.0 == 404) =>
+                .members
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &cell))
             {
-                return Ok(None);
+                return Ok(result?.1.clone());
             }
-            other => other?,
+        }
+        anyhow::bail!("membership changed during lookup")
+    }
+    // While streaming, suspend edits on a member event until a new lookup
+    // confirms access. Local blocks and changes to grants apply immediately.
+    pub fn can_stream(&self, user: &str, guild: Option<&str>) -> Result<bool> {
+        let c = &self.engine.settings.config;
+        let roles = if let Some(g) = guild {
+            let st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some((_, Some(roles))) = st
+                .members
+                .get(&(g.into(), user.into()))
+                .and_then(|cell| cell.get())
+            else {
+                return Ok(false);
+            };
+            roles.clone()
+        } else {
+            vec![]
         };
-        ensure!(
-            before == generation()
-                && v["roles"].is_array()
-                && (v["user"]["id"].is_null() || v["user"]["id"] == user),
-            "unconfirmed membership"
-        );
-        Ok(Some(roles(&v["roles"])))
+        Ok(self
+            .engine
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .policy(c)?
+            .allowed(c, user, guild, &roles))
     }
     pub async fn access(
         &self,
@@ -504,7 +605,7 @@ impl App {
         } else if benefits && (c.pro.enabled || c.limits.overrides.iter().any(|o| o.role.is_some()))
         {
             for g in c.guilds.keys() {
-                if let Some(r) = self.member(g, user).await? {
+                if let Ok(Some(r)) = self.member(g, user).await {
                     roles.extend(r)
                 }
             }

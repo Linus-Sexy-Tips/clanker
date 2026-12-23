@@ -51,7 +51,7 @@ impl Reply {
             let Ok(prev) = fetch(&self.room, id).await else {
                 break;
             };
-            if !prev.regular() || prev.time() < self.boundary {
+            if !prev.historical() || prev.time() < self.boundary {
                 break;
             }
             out.push(prev);
@@ -68,7 +68,11 @@ impl Reply {
                     &edit,
                     self.app.config.e2ee.strict_verification,
                     encrypted,
-                    self.msg.time(),
+                    if m.sender() == self.app.config.user_id {
+                        i64::MAX
+                    } else {
+                        self.msg.time()
+                    },
                 ) {
                     return text.into();
                 }
@@ -91,9 +95,12 @@ impl Reply {
         if history.len() > limit {
             return Ok(None);
         }
+        let policy = self.app.policy()?;
         let mut add = vec![];
         for m in history {
-            if !m.regular()
+            if !m.historical()
+                || policy.blocked.contains(m.sender())
+                || m.sender() == self.app.config.user_id && m.automated()
                 || m.time() < self.boundary
                 || engine
                     .notices
@@ -111,17 +118,13 @@ impl Reply {
             }
             let bot = m.sender() == self.app.config.user_id;
             if bot && replay {
-                let hit = engine
-                    .replay
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&c.cache, m.id(), &t.fingerprint);
+                let hit = engine.replay_for(m.id(), &t.fingerprint)?;
                 if let Some(hit) = hit
                     && hit.ids.len() + add.len() <= limit
                     && hit.tokens < t.chain
                 {
                     let mut allowed = true;
-                    for author in &hit.authors {
+                    for author in &hit.sources {
                         if !self.app.allowed(&self.room, author, self.dm).await? {
                             allowed = false;
                             break;
@@ -132,9 +135,6 @@ impl Reply {
                         break;
                     }
                 }
-            }
-            if !bot && !self.app.allowed(&self.room, m.sender(), self.dm).await? {
-                continue;
             }
             add.push((bot, m));
         }
@@ -147,6 +147,7 @@ impl Reply {
         }
         for (bot, m) in add.into_iter().rev() {
             let mut blocks = Vec::new();
+            let mut source = false;
             let mut label = if bot {
                 self.latest(&m, encrypted).await
             } else {
@@ -166,9 +167,22 @@ impl Reply {
                 } else {
                     self.latest(&m, encrypted).await
                 };
-                if matches!(string(&m.content()["msgtype"]), "m.text" | "m.emote") {
-                    chain.user_urls.extend(clanker_core::exa::user_urls(&body));
+                let text = matches!(
+                    string(&m.content()["msgtype"]),
+                    "m.text" | "m.emote" | "m.notice"
+                );
+                let urls = if text {
+                    clanker_core::exa::user_urls(&body)
+                } else {
+                    vec![]
+                };
+                source = !m.automated()
+                    && (!text || !urls.is_empty())
+                    && self.app.allowed(&self.room, m.sender(), self.dm).await?;
+                if source {
+                    chain.user_urls.extend(urls);
                 }
+                chain.author(m.sender(), source);
                 let body = clanker_core::escape_message(&body);
                 format!(
                     "{context}[{} · {}]\n<message>{body}</message>",
@@ -177,7 +191,7 @@ impl Reply {
                 )
             };
             let content = m.content();
-            if !bot && !matches!(string(&content["msgtype"]), "m.text" | "m.emote") {
+            if source && !matches!(string(&content["msgtype"]), "m.text" | "m.emote") {
                 let count = c.context.max_images;
                 if chain.images < count
                     && media::candidate(content, count)
@@ -210,9 +224,6 @@ impl Reply {
                 last["content"].as_array_mut().unwrap().extend(blocks)
             } else {
                 chain.messages.push(json!({"role":role,"content":blocks}));
-            }
-            if !bot && !chain.authors.iter().any(|a| a == m.sender()) {
-                chain.authors.push(m.sender().into());
             }
             chain.ids.push(m.id().into());
         }
@@ -262,7 +273,7 @@ pub fn window(
     // A previous payer's answer can land after this payer posted.
     // Only insert the bot's explicit replies to earlier requests.
     for older_msg in older {
-        if older_msg.thread() != Some(root) || !older_msg.regular() {
+        if older_msg.thread() != Some(root) || !older_msg.historical() {
             continue;
         }
         let replies = history[..at].iter().filter(|reply| {
