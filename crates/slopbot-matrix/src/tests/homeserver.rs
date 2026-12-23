@@ -603,13 +603,26 @@ async fn strict_refusal_only_bypasses_device_trust_for_fixed_notice() -> anyhow:
         .strict_verification = true;
     let mut msg = message("unverified");
     msg.trust = super::Trust::Unknown;
-    let reply = crate::reply::Reply::new(app.clone(), room, msg, false, 0);
+    let mut reply = crate::reply::Reply::new(app.clone(), room, msg, false, 0);
     assert!(reply.finish("private", true).await.is_err());
+    reply.refuse_unverified().await?;
+    reply.msg.raw["content"]["m.relates_to"] = json!({"rel_type":"m.thread","event_id":"$root"});
     reply.refuse_unverified().await?;
     app.db.lock().unwrap().left(ROOM)?;
     assert!(reply.refuse_unverified().await.is_err());
     let sent = sent.lock().unwrap();
-    assert_eq!(sent.len(), 1);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent[0]["m.relates_to"],
+        json!({"m.in_reply_to":{"event_id":"$id"}})
+    );
+    assert_eq!(
+        sent[1]["m.relates_to"],
+        json!({
+            "rel_type":"m.thread", "event_id":"$root", "is_falling_back":false,
+            "m.in_reply_to":{"event_id":"$id"}
+        })
+    );
     assert_eq!(sent[0]["msgtype"], "m.notice");
     assert!(sent[0]["body"].as_str().unwrap().contains("cross-signed"));
     Ok(())

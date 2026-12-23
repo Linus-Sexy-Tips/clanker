@@ -180,6 +180,30 @@ fn append(v: &mut V, x: &V) {
         *v = json!(string(x))
     }
 }
+// A dense array can allocate millions of Values before retained_value runs.
+// Count containers and separators before decoding, ignoring string payloads
+// (a single base64 PDF can span nearly the entire response budget).
+fn event_json(raw: &str) -> Result<V> {
+    const MAX_STRUCTURE: usize = 16 * 1024;
+    if raw.len() > MAX_STRUCTURE {
+        let mut bytes = raw.bytes();
+        let mut quoted = false;
+        let mut structure = 0;
+        while let Some(b) = bytes.next() {
+            match b {
+                b'\\' if quoted => {
+                    bytes.next();
+                }
+                b'"' => quoted = !quoted,
+                b'[' | b'{' | b',' if !quoted => {
+                    Budget::charge(&mut structure, 1, MAX_STRUCTURE)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(serde_json::from_str(raw)?)
+}
 impl Stream {
     fn merge(&mut self, v: &V) {
         if let Some(o) = v.as_object() {
@@ -193,13 +217,13 @@ impl Stream {
     pub fn line(&mut self, line: &str, nw: bool) -> Result<()> {
         if nw
             && let Some(raw) = line.strip_prefix(": cost ")
-            && let Ok(v) = serde_json::from_str::<V>(raw)
+            && let Ok(v) = event_json(raw)
         {
             self.usage["request_cost_usd"] = v["request_cost_usd"].clone()
         }
         if nw
             && let Some(raw) = line.strip_prefix(": energy ")
-            && let Ok(v) = serde_json::from_str::<V>(raw)
+            && let Ok(v) = event_json(raw)
         {
             tracing::info!(
                 joules = v["energy_joules"].as_f64(),
@@ -217,7 +241,7 @@ impl Stream {
         if raw.is_empty() {
             return Ok(());
         }
-        let v: V = serde_json::from_str(raw)?;
+        let mut v = event_json(raw)?;
         ensure!(v["error"].is_null(), "stream error");
         // JSON arrays and maps may cost far more than their wire representation.
         // Ordinary token deltas retain strings, not their JSON envelopes.
@@ -290,7 +314,7 @@ impl Stream {
                     512,
                 )?;
                 self.text += string(&b["text"]);
-                self.blocks.push(b.clone());
+                self.blocks.push(v["content_block"].take());
                 self.status.clear();
             }
             "content_block_delta" => {

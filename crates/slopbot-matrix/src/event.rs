@@ -97,14 +97,14 @@ impl Message {
             || c["org.matrix.msc1767.automated"] == true
     }
     pub fn historical(&self) -> bool {
-        self.regular() || self.content()["msgtype"] == "m.notice" && self.valid_message()
-    }
-    pub fn regular(&self) -> bool {
         self.valid_message()
             && matches!(
                 string(&self.content()["msgtype"]),
-                "m.text" | "m.emote" | "m.image" | "m.video" | "m.audio" | "m.file"
+                "m.text" | "m.emote" | "m.image" | "m.video" | "m.audio" | "m.file" | "m.notice"
             )
+    }
+    pub fn regular(&self) -> bool {
+        self.historical() && !self.automated()
     }
     fn valid_message(&self) -> bool {
         self.trust != Trust::Rejected

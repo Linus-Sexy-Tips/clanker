@@ -216,8 +216,17 @@ async fn rejected_preserved_thinking_rebuilds_only_on_initial_call() {
     assert!(ch.messages[0]["content"][0]["cache_control"].is_null());
 }
 
+#[derive(Clone, Copy)]
+enum Change {
+    BlockAuthor,
+    LostRole,
+    LookupFailed,
+    Denied,
+}
 #[derive(Default)]
-struct PlatformProbe {
+struct PlatformProbe<'a> {
+    change: Option<(Change, &'a crate::engine::Engine)>,
+    checks: std::sync::atomic::AtomicUsize,
     denied: bool,
     overflow: bool,
     too_long: bool,
@@ -230,8 +239,27 @@ struct PlatformProbe {
     reactions: Mutex<Vec<String>>,
 }
 #[async_trait::async_trait]
-impl crate::engine::Platform for PlatformProbe {
+impl crate::engine::Platform for PlatformProbe<'_> {
     async fn authorize(&self, _: &crate::engine::Turn) -> Result<Option<Vec<String>>> {
+        if let Some((change, engine)) = self.change {
+            // Initial authorization and first provider call both succeed.
+            if self
+                .checks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                < 2
+            {
+                return Ok(Some(vec!["42".into()]));
+            }
+            return match change {
+                Change::BlockAuthor => {
+                    engine.store.lock().unwrap().change("block", "user", "2")?;
+                    Ok(Some(vec!["42".into()]))
+                }
+                Change::LostRole => Ok(Some(vec![])),
+                Change::LookupFailed => anyhow::bail!("roles unavailable"),
+                Change::Denied => Ok(None),
+            };
+        }
         Ok((!self.denied).then(Vec::new))
     }
     async fn history(&self, _: &Tier, replay: bool) -> Result<Option<Chain>> {
@@ -246,6 +274,7 @@ impl crate::engine::Platform for PlatformProbe {
             return Ok(None);
         }
         let mut ch = chain();
+        ch.author("2", false);
         ch.replayed = replay;
         if replay {
             ch.messages.insert(
@@ -283,6 +312,54 @@ fn turn() -> crate::engine::Turn {
         command: None,
         roles: vec![],
         batch: false,
+    }
+}
+#[tokio::test]
+async fn interrupted_continuations_explain_partial_answers_unless_access_was_revoked() {
+    for change in [
+        Change::BlockAuthor,
+        Change::LostRole,
+        Change::LookupFailed,
+        Change::Denied,
+    ] {
+        let response = if matches!(change, Change::LostRole) {
+            // Exercise the separate authorization before an Exa call.
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"partial"}}
+data: {"type":"content_block_stop","index":0}
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"web_search","input":{"query":"q"}}}
+data: {"type":"content_block_stop","index":1}
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+data: {"type":"message_stop"}
+"#.into()
+        } else {
+            events(
+                json!({"type":"text","text":"partial"}),
+                "pause_turn",
+                json!({}),
+            )
+        };
+        let (url, job) = http::serve(vec![(200, response)]).await;
+        let engine = crate::engine::Engine::new(
+            settings(),
+            crate::store::Store::open(":memory:").unwrap(),
+            client(url, "anthropic"),
+        );
+        let probe = PlatformProbe {
+            change: Some((change, &engine)),
+            ..Default::default()
+        };
+        engine.run(&probe, turn()).await.unwrap();
+        job.await.unwrap();
+        let replies = probe.replies.lock().unwrap();
+        if matches!(change, Change::Denied) {
+            assert!(replies.is_empty());
+        } else {
+            assert_eq!(replies.len(), 1);
+            assert!(replies[0].starts_with("partial") && replies[0].contains("interrupted"));
+            assert_eq!(*probe.notices.lock().unwrap(), [false]);
+            let fp = engine.settings.tier(false, None).fingerprint;
+            assert!(engine.replay_for("answer", &fp).unwrap().is_none());
+        }
     }
 }
 #[tokio::test]
@@ -625,6 +702,18 @@ async fn command_refresh_and_ledger_block_prevent_mutation() {
     }
 }
 #[test]
+fn dense_sse_arrays_hit_the_limit_before_json_decoding() {
+    let mut line = String::from("data: {\"type\":\"content_block_delta\",\"extra\":[");
+    line.push_str(&"0,".repeat(20 * 1024 * 1024));
+    // The missing closing brackets would be a syntax error after allocating the array.
+    let mut stream = Stream::default();
+    assert!(stream.line(&line, false).unwrap_err().is::<wire::Limit>());
+    let text = r#"\"[,{"#.repeat(20_000);
+    let block = json!({"type":"content_block_start","content_block":{"type":"text","text":text}});
+    stream.line(&format!("data: {block}"), false).unwrap();
+    assert_eq!(stream.text, text);
+}
+#[test]
 fn malformed_blocks_and_excessive_arguments_fail_cleanly() {
     let mut stream = Stream::default();
     for block in [json!(1), json!(false), json!([]), V::Null] {
@@ -774,6 +863,41 @@ async fn native_status_bypasses_text_throttle() {
     job.await.unwrap();
 }
 #[tokio::test]
+async fn paused_pdf_uses_fetch_allowance_but_text_still_counts() {
+    let mut s = settings();
+    s.config.tools.provider = "anthropic".into();
+    let t = s.tier(false, None);
+    let data = "a".repeat(512 * 1024);
+    let block = json!({"type":"web_fetch_tool_result","tool_use_id":"fetch",
+        "content":{"type":"web_fetch_result","content":{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":data}}}});
+    let (url, job) = http::serve(vec![
+        (200, events(block.clone(), "pause_turn", json!({}))),
+        (
+            200,
+            events(json!({"type":"text","text":"done"}), "end_turn", json!({})),
+        ),
+    ])
+    .await;
+    let mut ch = chain();
+    let result = client(url, "anthropic")
+        .run(
+            &s.config,
+            &t,
+            &mut ch,
+            &Ledger::default(),
+            &watch::channel(Frame::default()).0,
+        )
+        .await;
+    assert!(matches!(result, Outcome::Answer(ref text, true) if text == "done"));
+    let requests = job.await.unwrap();
+    assert_eq!(http::body(&requests[1])["messages"][1]["content"][0], block);
+    let allowance = s.config.tools.web_fetch.max_content_tokens;
+    assert!((allowance..t.chain).contains(&ch.tokens));
+    let mut body = body(&s.config, &t, &ch.messages, 0);
+    body["messages"][0]["content"][0]["text"] = json!(data);
+    assert!(estimate(&body, allowance) > t.max_request_tokens);
+}
+#[tokio::test]
 async fn continuation_checks_request_budget_and_remaining_native_tools() {
     for limit in [true, false] {
         let mut s = settings();
@@ -781,7 +905,10 @@ async fn continuation_checks_request_budget_and_remaining_native_tools() {
         let mut t = s.tier(false, None);
         t.searches = 2;
         if limit {
-            t.max_request_tokens = estimate(&body(&s.config, &t, &chain().messages, 0)) + 10;
+            t.max_request_tokens = estimate(
+                &body(&s.config, &t, &chain().messages, 0),
+                s.config.tools.web_fetch.max_content_tokens,
+            ) + 10;
         }
         let mut responses = vec![(
             200,

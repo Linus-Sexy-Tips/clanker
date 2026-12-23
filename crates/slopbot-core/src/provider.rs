@@ -31,6 +31,8 @@ pub struct Frame {
 }
 #[async_trait::async_trait]
 pub trait Billing {
+    /// Only a confirmed loss of the asker's access returns Ok(false).
+    /// Errors interrupt the turn with a note, subject to delivery checks.
     async fn authorized(&self, _authors: &[String]) -> Result<bool> {
         Ok(true)
     }
@@ -170,9 +172,10 @@ impl Providers {
         };
         let mut budget = wire::Budget::default();
         let mut remaining = t.clone();
+        let pdf_tokens = c.tools.web_fetch.max_content_tokens;
         for turn in 0..=(t.searches + t.fetches + 3) {
             let body = wire::body(c, &remaining, &chain.messages, checkpoint);
-            if estimate(&body) > t.max_request_tokens {
+            if estimate(&body, pdf_tokens) > t.max_request_tokens {
                 return incomplete(&mut web, &text, "The request reached its context limit.");
             }
             let mut retries = 0;
@@ -181,16 +184,10 @@ impl Providers {
                 if Instant::now() >= deadline {
                     return Outcome::Failed;
                 }
-                match bill.authorized(&chain.authors).await {
-                    Ok(true) => {}
-                    Ok(false) => return Outcome::AccessChanged,
-                    Err(_) => {
-                        return incomplete(
-                            &mut web,
-                            &text,
-                            "I couldn't check your access. Please try again later.",
-                        );
-                    }
+                if let Some(outcome) =
+                    access_stop(bill.authorized(&chain.authors).await, &mut web, &text)
+                {
+                    return outcome;
                 }
                 if let Some(reason) = bill.stop_reason() {
                     return incomplete(&mut web, &text, reason);
@@ -345,7 +342,7 @@ impl Providers {
                     || b["type"] == "server_tool_use"
                     || string(&b["type"]).ends_with("_tool_result")
                 {
-                    chain.tokens += b.to_string().len().div_ceil(2)
+                    chain.tokens += estimate(b, pdf_tokens);
                 }
             }
             chain
@@ -380,16 +377,10 @@ impl Providers {
                             if Instant::now() >= deadline {
                                 return Outcome::Failed;
                             }
-                            match bill.authorized(&chain.authors).await {
-                                Ok(true) => {}
-                                Ok(false) => return Outcome::AccessChanged,
-                                Err(_) => {
-                                    return incomplete(
-                                        &mut web,
-                                        &text,
-                                        "I couldn't check your access. Please try again later.",
-                                    );
-                                }
+                            if let Some(outcome) =
+                                access_stop(bill.authorized(&chain.authors).await, &mut web, &text)
+                            {
+                                return outcome;
                             }
                             if let Some(reason) = bill.stop_reason() {
                                 return incomplete(&mut web, &text, reason);
@@ -482,10 +473,10 @@ impl Providers {
 }
 // Match the history estimate of two UTF-8 bytes per token, including
 // structural overhead. Base64 images are billed by patches, not bytes.
-fn estimate(v: &V) -> usize {
-    fn bytes(v: &V) -> usize {
+fn estimate(v: &V, pdf_tokens: usize) -> usize {
+    fn bytes(v: &V, pdf_tokens: usize) -> usize {
         match v {
-            V::Array(a) => 2 + a.iter().map(|v| bytes(v) + 1).sum::<usize>(),
+            V::Array(a) => 2 + a.iter().map(|v| bytes(v, pdf_tokens) + 1).sum::<usize>(),
             V::Object(_)
                 if v["type"] == "image" && v["source"]["type"] == "base64"
                     || v["type"] == "image_url"
@@ -493,13 +484,38 @@ fn estimate(v: &V) -> usize {
             {
                 9600
             }
-            V::Object(o) => 2 + o.iter().map(|(k, v)| k.len() + 4 + bytes(v)).sum::<usize>(),
+            V::Object(o) => {
+                // Native fetch doesn't report PDF page tokens. Reserve the configured
+                // per-fetch allowance for the binary payload and count all text normally.
+                let pdf = v["type"] == "base64" && v["media_type"] == "application/pdf";
+                let mut total = 2;
+                for (key, value) in o {
+                    total += key.len() + 4;
+                    total += if pdf && key == "data" && value.is_string() {
+                        2 * pdf_tokens
+                    } else {
+                        bytes(value, pdf_tokens)
+                    };
+                }
+                total
+            }
             V::String(s) => s.len() + 2,
             V::Number(n) => n.as_str().len(),
             _ => 5,
         }
     }
-    bytes(v).div_ceil(2)
+    bytes(v, pdf_tokens).div_ceil(2)
+}
+fn access_stop(access: Result<bool>, web: &mut Web, text: &str) -> Option<Outcome> {
+    match access {
+        Ok(true) => None,
+        Ok(false) => Some(Outcome::AccessChanged),
+        Err(_) => Some(incomplete(
+            web,
+            text,
+            "Answer interrupted. I couldn't confirm access to continue. Please try again.",
+        )),
+    }
 }
 fn incomplete(web: &mut Web, text: &str, note: &str) -> Outcome {
     if text.trim().is_empty() {

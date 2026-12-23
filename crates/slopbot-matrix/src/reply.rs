@@ -87,7 +87,11 @@ impl Reply {
                 && self.current()?,
             "access changed"
         );
-        let msg = json!({"msgtype":"m.notice","body":"Use a verified, cross-signed device in an encrypted room for this request."});
+        let msg = json!({
+            "msgtype":"m.notice",
+            "body":"Use a verified, cross-signed device in an encrypted room for this request.",
+            "m.relates_to":render::relation(self.msg.id(), self.msg.thread())
+        });
         let sent = self.room.send_raw("m.room.message", msg).await?;
         self.app.engine.notice(sent.response.event_id.to_string());
         Ok(())

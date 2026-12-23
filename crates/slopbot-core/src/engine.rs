@@ -92,8 +92,17 @@ impl Billing for Account<'_> {
         let Some(p) = self.platform else {
             return Ok(true);
         };
-        let roles = tokio::time::timeout_at(self.deadline, p.authorize(self.turn)).await??;
-        Ok(roles.as_ref() == Some(&self.turn.roles) && !self.engine.any_blocked(authors)?)
+        let Some(roles) = tokio::time::timeout_at(self.deadline, p.authorize(self.turn)).await??
+        else {
+            return Ok(false);
+        };
+        // The asker can still receive an answer, but we can no longer use
+        // this turn's original tier, spending allowance or history.
+        anyhow::ensure!(
+            roles == self.turn.roles && !self.engine.any_blocked(authors)?,
+            "turn permissions changed"
+        );
+        Ok(true)
     }
     fn deadline(&self) -> tokio::time::Instant {
         self.deadline

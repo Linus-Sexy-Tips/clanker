@@ -761,6 +761,34 @@ async fn dispatch_has_a_hard_cap() {
 }
 
 #[tokio::test]
+async fn dm_benefits_refresh_compares_confirmed_role_sets_without_revoking_access() {
+    let (base, job) = http::serve(vec![
+        (200, json!({"roles":["42","23"]}).to_string()),
+        (200, json!({"roles":["23","42"]}).to_string()),
+        (403, "{}".into()),
+    ])
+    .await;
+    let mut a = app(&base);
+    std::sync::Arc::get_mut(&mut a)
+        .unwrap()
+        .engine
+        .settings
+        .config
+        .pro
+        .enabled = true;
+    let roles = a.access("1", None, true).await.unwrap().unwrap();
+    for expected in [roles, vec![]] {
+        a.dispatch(
+            "GUILD_MEMBER_UPDATE",
+            &json!({"guild_id":"7","user":{"id":"1"}}),
+            &mut tokio::task::JoinSet::new(),
+        );
+        assert_eq!(a.access("1", None, true).await.unwrap(), Some(expected));
+    }
+    assert!(a.access("1", None, false).await.unwrap().is_some());
+    job.await.unwrap();
+}
+#[tokio::test]
 async fn dm_role_benefits_refresh_on_member_removal() {
     let (base, job) = http::serve(vec![
         (200, json!({"roles":["42"]}).to_string()),

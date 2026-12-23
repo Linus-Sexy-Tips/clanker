@@ -182,6 +182,21 @@ fn triggers_and_fallbacks() {
     assert!(addressed(&m).is_none());
 }
 #[test]
+fn automated_messages_only_appear_in_history() {
+    for marker in ["m.automated", "org.matrix.msc1767.automated"] {
+        let mut m = message("!slopbot help");
+        m.raw["content"][marker] = json!(true);
+        assert!(m.historical());
+        assert!(!m.regular());
+        assert!(
+            m.addressed(BOT, "!slopbot", true, true, true, None)
+                .is_none()
+        );
+        m.raw["content"][marker] = json!(false);
+        assert!(m.regular());
+    }
+}
+#[test]
 fn notices_edits_and_redactions_never_trigger() {
     let mut m = message("!slopbot hello");
     m.raw["content"]["msgtype"] = json!("m.notice");

@@ -604,12 +604,17 @@ impl App {
             roles = r;
         } else if benefits && (c.pro.enabled || c.limits.overrides.iter().any(|o| o.role.is_some()))
         {
+            // DM access is independent of guild benefits. Omit unconfirmed
+            // roles so the engine interrupts a turn that relied on them.
             for g in c.guilds.keys() {
                 if let Ok(Some(r)) = self.member(g, user).await {
                     roles.extend(r)
                 }
             }
         }
+        // Compare role sets across refreshes, independent of API ordering.
+        roles.sort_unstable();
+        roles.dedup();
         Ok(policy()?.allowed(c, user, guild, &roles).then_some(roles))
     }
     async fn handle(self: Arc<Self>, msg: V, read_at: std::time::Instant) -> Result<()> {
