@@ -1,6 +1,6 @@
 # SlopBot
 
-SlopBot answers questions on [Fluxer](https://fluxer.app) and Matrix. Each Rust binary runs independently and has its own config, secrets, access rules, and SQLite ledger.
+SlopBot answers questions on [Fluxer](https://fluxer.app) and [Matrix](https://matrix.org). Each Rust binary runs independently and has its own config, secrets, access rules, and SQLite ledger.
 
 | Platform | Image | Example config |
 | --- | --- | --- |
