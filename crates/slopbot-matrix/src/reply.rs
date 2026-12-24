@@ -26,6 +26,11 @@ use std::{
 };
 use tokio::{sync::watch, time::interval};
 
+#[derive(Clone)]
+struct Draft {
+    id: String,
+    thread: Option<String>,
+}
 pub struct Reply {
     pub app: Arc<App>,
     pub room: Room,
@@ -34,17 +39,38 @@ pub struct Reply {
     pub boundary: i64,
     pub privileged: bool,
     pub(crate) generation: Option<i64>,
-    draft: Mutex<Option<String>>,
+    draft: Mutex<Option<Draft>>,
 }
-pub fn edit_timer(ms: u64) -> tokio::time::Interval {
-    let mut timer = interval(Duration::from_millis(ms));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    timer
+pub fn auto_thread(notice: bool, threshold: usize, text: &str) -> bool {
+    !notice && threshold > 0 && slopbot_core::render::answer_text(text).chars().count() > threshold
 }
-pub fn auto_thread(dm: bool, notice: bool, threshold: usize, text: &str) -> bool {
-    !dm && !notice
-        && threshold > 0
-        && slopbot_core::render::answer_text(text).chars().count() > threshold
+pub fn compose(text: &str, status: &str) -> String {
+    let text = text.trim();
+    let status = status.trim();
+    match (text.is_empty(), status.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => format!("*{status}*"),
+        (false, true) => text.into(),
+        (false, false) => format!("{text}\n\n*{status}*"),
+    }
+}
+pub fn stream_thread(
+    existing: Option<&str>,
+    question: &str,
+    threshold: usize,
+    text: &str,
+    status: &str,
+) -> Option<Option<String>> {
+    if let Some(root) = existing {
+        return Some(Some(root.to_owned()));
+    }
+    if threshold == 0 {
+        return Some(None);
+    }
+    if !status.trim().is_empty() || auto_thread(false, threshold, text) {
+        return Some(Some(question.to_owned()));
+    }
+    None
 }
 impl Reply {
     pub fn new(app: Arc<App>, room: Room, msg: Message, dm: bool, boundary: i64) -> Self {
@@ -108,11 +134,15 @@ impl Reply {
             .await?
             && self.current()?)
     }
-    fn thread(&self, text: &str, notice: bool) -> Option<&str> {
+    fn thread(&self, text: &str, notice: bool, draft: Option<&Draft>) -> Option<String> {
+        if let Some(d) = draft {
+            return d.thread.clone();
+        }
         let threshold = self.app.engine.settings.config.replies.thread_after_chars;
         self.msg
             .thread()
-            .or_else(|| auto_thread(self.dm, notice, threshold, text).then(|| self.msg.id()))
+            .map(str::to_owned)
+            .or_else(|| auto_thread(notice, threshold, text).then(|| self.msg.id().to_owned()))
     }
     async fn typing(&self, on: bool) {
         let state = if on {
@@ -130,16 +160,22 @@ impl Reply {
             ))
             .await;
     }
-    async fn post(&self, text: &str, notice: bool, partial: bool) -> Result<Vec<String>> {
+    async fn post(
+        &self,
+        text: &str,
+        notice: bool,
+        partial: bool,
+        forced_thread: Option<Option<String>>,
+    ) -> Result<Vec<String>> {
         let id = self.room.room_id().as_str();
-        let thread = self.thread(text, notice);
         let draft = self
             .draft
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let rel = render::relation(self.msg.id(), thread);
-        let parts = render::parts(text, notice, &rel, draft.as_deref())?;
+        let thread = forced_thread.unwrap_or_else(|| self.thread(text, notice, draft.as_ref()));
+        let rel = render::relation(self.msg.id(), thread.as_deref());
+        let parts = render::parts(text, notice, &rel, draft.as_ref().map(|d| d.id.as_str()))?;
         if partial && parts.len() != 1 {
             return Ok(vec![]);
         }
@@ -156,14 +192,14 @@ impl Reply {
                 .event_id
                 .to_string();
             let key = if i == 0 {
-                draft.clone().unwrap_or(sent)
+                draft.as_ref().map_or(sent, |d| d.id.clone())
             } else {
                 sent
             };
             if notice {
                 self.app.engine.notice(key.clone())
             }
-            if i == 0 && thread == Some(self.msg.id()) && !notice {
+            if i == 0 && thread.as_deref() == Some(self.msg.id()) && !notice {
                 self.app
                     .db
                     .lock()
@@ -174,7 +210,10 @@ impl Reply {
                 *self
                     .draft
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key.clone());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Draft {
+                    id: key.clone(),
+                    thread: thread.clone(),
+                });
             }
             ids.push(key);
         }
@@ -217,21 +256,52 @@ impl Platform for Reply {
     }
     async fn stream(&self, mut rx: watch::Receiver<Frame>) {
         let mut typing = interval(Duration::from_secs(15));
-        let mut edits = edit_timer(self.app.config.edit_interval_ms);
-        edits.tick().await;
+        let cadence = Duration::from_millis(self.app.config.edit_interval_ms);
         let mut last = String::new();
+        let mut last_edit: Option<tokio::time::Instant> = None;
+        let sleep = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(sleep);
+        let mut armed = false;
         loop {
             tokio::select! {
-                result = rx.changed() => if result.is_err() { break },
+                result = rx.changed() => {
+                    if result.is_err() { break }
+                    if self.app.config.stream && !armed {
+                        let next = last_edit.map_or_else(tokio::time::Instant::now, |t| t + cadence);
+                        sleep.as_mut().reset(next);
+                        armed = true;
+                    }
+                }
                 _ = typing.tick() => self.typing(true).await,
-                _ = edits.tick(), if self.app.config.stream => {
-                    let frame = rx.borrow().text.clone();
-                    // A replacement cannot change the original thread.
-                    let ready = self.dm || self.thread(&frame,false).is_some()
-                        || self.app.engine.settings.config.replies.thread_after_chars == 0;
-                    if ready && !frame.is_empty() && frame != last {
-                        let _ = self.post(&frame, false, true).await;
-                        last = frame;
+                _ = &mut sleep, if armed => {
+                    armed = false;
+                    let frame = rx.borrow_and_update().clone();
+                    let draft = self
+                        .draft
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let threshold = self.app.engine.settings.config.replies.thread_after_chars;
+                    let thread = if let Some(d) = draft {
+                        Some(d.thread)
+                    } else {
+                        stream_thread(
+                            self.msg.thread(),
+                            self.msg.id(),
+                            threshold,
+                            &frame.text,
+                            &frame.status,
+                        )
+                    };
+                    let Some(thread) = thread else { continue };
+                    let rendered = compose(&frame.text, &frame.status);
+                    if !rendered.is_empty()
+                        && rendered != last
+                        && let Ok(ids) = self.post(&rendered, false, true, Some(thread)).await
+                        && !ids.is_empty()
+                    {
+                        last = rendered;
+                        last_edit = Some(tokio::time::Instant::now());
                     }
                 }
             }
@@ -239,7 +309,7 @@ impl Platform for Reply {
         self.typing(false).await;
     }
     async fn finish(&self, text: &str, notice: bool) -> Result<Vec<String>> {
-        let ids = self.post(text, notice, false).await?;
+        let ids = self.post(text, notice, false, None).await?;
         if self.app.config.read_receipts {
             let _ = self
                 .room

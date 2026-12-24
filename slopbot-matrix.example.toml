@@ -128,7 +128,7 @@ max_request_tokens = 200000
 user_daily_usd = 10.00                    # per pro user per day (overrides above it still apply)
 
 [replies]
-thread_after_chars = 500                  # longer answers in a room move to a thread (0 = never)
+thread_after_chars = 500                  # longer answers (and web-tool replies) move to a thread (0 = never)
 
 [presence]
 status = "online"                         # online, idle, dnd, or invisible
