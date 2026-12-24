@@ -6,7 +6,11 @@ use std::{path::Path, sync::Mutex};
 #[path = "../../../../tests/http.rs"]
 mod http;
 #[derive(Default)]
-struct Ledger(Mutex<Vec<Option<i64>>>, Option<Instant>);
+struct Ledger(
+    Mutex<Vec<Option<i64>>>,
+    Option<Instant>,
+    Mutex<Vec<(String, u16, Option<String>)>>,
+);
 impl Billing for Ledger {
     fn deadline(&self) -> Instant {
         self.1
@@ -18,8 +22,11 @@ impl Billing for Ledger {
     fn record(&self, _: &str, _: Usage, cost: Option<i64>) {
         self.0.lock().unwrap().push(cost)
     }
-    fn fault(&self, _: &str, status: u16) {
-        panic!("unexpected failure {status}")
+    fn fault(&self, provider: &str, status: u16, detail: Option<&str>) {
+        self.2
+            .lock()
+            .unwrap()
+            .push((provider.into(), status, detail.map(str::to_owned)));
     }
 }
 fn settings() -> Settings {
@@ -209,6 +216,61 @@ data: [DONE]
     assert_eq!(
         body(&s.config, &t, &ch.messages, 0)["messages"][2]["reasoning_content"],
         "plan"
+    );
+}
+#[tokio::test]
+async fn exa_prohibited_content_stops_web_tools_and_reports_tag() {
+    let s = settings();
+    let t = s.tier(false, None);
+    let two_tools = [
+        json!({"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"web_search","input":{"query":"first"}}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"b","name":"web_search","input":{"query":"second"}}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}),
+        json!({"type":"message_stop"}),
+    ]
+    .into_iter()
+    .map(|v| format!("data: {v}\n\n"))
+    .collect::<String>();
+    let (url, job) = http::serve(vec![
+        (200, two_tools),
+        (
+            403,
+            json!({"requestId":"req1","tag":"PROHIBITED_CONTENT","error":"refused"}).to_string(),
+        ),
+        (
+            200,
+            events(
+                json!({"type":"text","text":"answer without search"}),
+                "end_turn",
+                json!({"output_tokens":3}),
+            ),
+        ),
+    ])
+    .await;
+    let mut ch = chain();
+    let db = Ledger::default();
+    let result = client(url, &t.provider)
+        .run(
+            &s.config,
+            &t,
+            &mut ch,
+            &db,
+            &watch::channel(Frame::default()).0,
+        )
+        .await;
+    assert!(matches!(result, Outcome::Answer(ref a, false) if a == "answer without search"));
+    let reqs = job.await.unwrap();
+    // Only 1 Exa request sent (second tool call in batch skipped), then 1 follow-up model call with no tools.
+    assert_eq!(reqs.len(), 3);
+    assert!(reqs[1].starts_with("POST /search "));
+    let follow = http::body(&reqs[2]);
+    assert!(follow.get("tools").is_none());
+    assert_eq!(
+        *db.2.lock().unwrap(),
+        vec![("exa".into(), 403, Some("PROHIBITED_CONTENT".into()))]
     );
 }
 #[tokio::test]
@@ -659,6 +721,7 @@ async fn deadline_preserves_partial_usage() {
     let db = Ledger(
         Default::default(),
         Some(Instant::now() + Duration::from_millis(500)),
+        Default::default(),
     );
     let result = client(url, &t.provider)
         .run(

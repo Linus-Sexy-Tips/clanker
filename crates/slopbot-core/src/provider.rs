@@ -41,7 +41,7 @@ pub trait Billing {
         Instant::now() + Duration::from_secs(3600)
     }
     fn record(&self, provider: &str, usage: Usage, cost: Option<i64>);
-    fn fault(&self, provider: &str, status: u16);
+    fn fault(&self, provider: &str, status: u16, detail: Option<&str>);
 }
 pub enum Outcome {
     Answer(String, bool),
@@ -177,6 +177,7 @@ impl Providers {
         };
         let mut budget = wire::Budget::default();
         let mut remaining = t.clone();
+        let mut web_refused = false;
         let pdf_tokens = c.tools.web_fetch.max_content_tokens;
         for turn in 0..=(t.searches + t.fetches + 3) {
             let body = wire::body(c, &remaining, &chain.messages, checkpoint);
@@ -268,7 +269,7 @@ impl Providers {
                     .iter()
                     .any(|s| detail.contains(s));
                     if credit || matches!(status, 401..=403) {
-                        bill.fault(&t.provider, if credit { 402 } else { status })
+                        bill.fault(&t.provider, if credit { 402 } else { status }, None)
                     }
                     return Outcome::Failed;
                 }
@@ -384,6 +385,15 @@ impl Providers {
                     let mut used = false;
                     for tool in stream.blocks.iter().filter(|b| b["type"] == "tool_use") {
                         let mut result = json!({"type":"tool_result","tool_use_id":tool["id"],"content":"Web request failed. Try another source.","is_error":true});
+                        if web_refused {
+                            result["content"] = json!(
+                                "Web request refused by the search provider's content policy. Do not retry web search."
+                            );
+                            reusable = false;
+                            chain.tokens += result.to_string().len().div_ceil(2);
+                            results.push(result);
+                            continue;
+                        }
                         let request = web.request(&c.tools, tool);
                         if let Ok((path, body)) = request {
                             if Instant::now() >= deadline {
@@ -413,8 +423,10 @@ impl Providers {
                                 ),
                             )
                             .await
-                            .unwrap_or(Err(0))
-                            {
+                            .unwrap_or(Err(exa::Fault {
+                                status: 0,
+                                tag: None,
+                            })) {
                                 Ok((v, cost)) => {
                                     bill.record(
                                         "exa",
@@ -437,14 +449,25 @@ impl Providers {
                                         result["is_error"] = json!(false)
                                     }
                                 }
-                                Err(status) => {
+                                Err(fault) => {
                                     tracing::warn!(
                                         provider = "exa",
-                                        status,
+                                        status = fault.status,
+                                        tag = fault.tag.as_deref(),
                                         kind = "web_request",
                                         "web request failed"
                                     );
-                                    bill.fault("exa", status)
+                                    bill.fault("exa", fault.status, fault.tag.as_deref());
+                                    if fault.content_refusal() {
+                                        web_refused = true;
+                                        web.disable();
+                                        remaining.searches = 0;
+                                        remaining.fetches = 0;
+                                        reusable = false;
+                                        result["content"] = json!(
+                                            "Web request refused by the search provider's content policy. Do not retry web search."
+                                        );
+                                    }
                                 }
                             }
                         } else if let Err(reason) = request {

@@ -189,14 +189,43 @@ impl Billing for Account<'_> {
             ))
         }
     }
-    fn fault(&self, provider: &str, status: u16) {
+    fn fault(&self, provider: &str, status: u16, detail: Option<&str>) {
         if !matches!(status, 401..=403) {
             return;
         }
-        let kind = if status == 402 {
-            "spend limit"
-        } else {
-            "authentication failure"
+        let (kind, message) = match (status, detail) {
+            (402, _) => (
+                "spend limit",
+                format!("{provider} reported a spend limit. Check the account and billing."),
+            ),
+            (403, Some(tag @ ("PROHIBITED_CONTENT" | "CONTENT_FILTER_ERROR"))) => (
+                tag,
+                format!(
+                    "{provider} refused a request ({tag}). Web tools were stopped for that turn; check the {provider} dashboard for warnings."
+                ),
+            ),
+            (403, Some(tag @ "TEAM_BLOCKED")) => (
+                tag,
+                format!("{provider} blocked API access ({tag}). Check the {provider} dashboard."),
+            ),
+            (403, Some(tag)) => (
+                tag,
+                format!(
+                    "{provider} returned HTTP 403 ({tag}). Check the account, plan, and API key."
+                ),
+            ),
+            (403, None) => (
+                "forbidden",
+                format!(
+                    "{provider} returned HTTP 403 (forbidden). Check the account, permissions, and API key."
+                ),
+            ),
+            _ => (
+                "authentication failure",
+                format!(
+                    "{provider} reported an authentication failure (HTTP {status}). Check the account and API key."
+                ),
+            ),
         };
         if self
             .engine
@@ -206,9 +235,7 @@ impl Billing for Account<'_> {
             .mark(kind, provider, &day(&self.engine.settings.zone))
             .unwrap_or(true)
         {
-            self.alert(format!(
-                "{provider} reported a {kind}. Check the account and API key."
-            ))
+            self.alert(message)
         }
     }
 }
@@ -724,5 +751,35 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(db.totals("1", &date).unwrap(), (1000, 1100));
         assert_eq!(db.stats(&date).unwrap(), [2, 1100, 0, 0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn fault_alerts_scope_by_status_and_tag() {
+        let engine = build(true);
+        let tier = engine.settings.tier(false, None);
+        let turn = turn();
+        let bill = Account {
+            platform: None,
+            engine: &engine,
+            turn: &turn,
+            tier: &tier,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+            cap: 1000,
+            alerts: Default::default(),
+            model_row: Default::default(),
+        };
+        bill.fault("exa", 403, Some("PROHIBITED_CONTENT"));
+        bill.fault("exa", 403, Some("PROHIBITED_CONTENT"));
+        bill.fault("exa", 403, Some("TEAM_BLOCKED"));
+        bill.fault("exa", 403, None);
+        bill.fault("exa", 401, None);
+        bill.fault("exa", 402, None);
+        let alerts = bill.alerts.lock().unwrap().clone();
+        assert_eq!(alerts.len(), 5);
+        assert!(alerts[0].contains("PROHIBITED_CONTENT") && !alerts[0].contains("authentication"));
+        assert!(alerts[1].contains("TEAM_BLOCKED"));
+        assert!(alerts[2].contains("HTTP 403 (forbidden)"));
+        assert!(alerts[3].contains("authentication failure (HTTP 401)"));
+        assert!(alerts[4].contains("spend limit"));
     }
 }

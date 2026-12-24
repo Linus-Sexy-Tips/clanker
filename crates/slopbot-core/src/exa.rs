@@ -120,6 +120,10 @@ impl Web {
             fetch,
         }
     }
+    pub fn disable(&mut self) {
+        self.search = 0;
+        self.fetch = 0;
+    }
     pub fn request(&mut self, c: &Tools, tool: &V) -> Result<(&'static str, V), &'static str> {
         let s = &c.web_search;
         let f = &c.web_fetch;
@@ -228,13 +232,36 @@ impl Web {
         text
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    pub status: u16,
+    pub tag: Option<String>,
+}
+impl Fault {
+    pub fn content_refusal(&self) -> bool {
+        self.status == 403
+            && matches!(
+                self.tag.as_deref(),
+                Some("PROHIBITED_CONTENT" | "CONTENT_FILTER_ERROR")
+            )
+    }
+}
+fn error_tag(bytes: &[u8]) -> Option<String> {
+    let v: V = serde_json::from_slice(bytes).ok()?;
+    let t = v["tag"].as_str()?.trim();
+    (!t.is_empty()
+        && t.len() <= 64
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+    .then(|| t.to_owned())
+}
 pub async fn post(
     client: &reqwest::Client,
     base: &str,
     key: &str,
     path: &str,
     body: &V,
-) -> Result<(V, Option<i64>), u16> {
+) -> Result<(V, Option<i64>), Fault> {
     let r = client
         .post(format!("{}/{path}", base.trim_end_matches('/')))
         .header("x-api-key", key)
@@ -242,23 +269,42 @@ pub async fn post(
         .json(body)
         .send()
         .await
-        .map_err(|_| 0u16)?;
+        .map_err(|_| Fault {
+            status: 0,
+            tag: None,
+        })?;
     if !r.status().is_success() {
+        let status = r.status().as_u16();
+        let req_id = crate::provider::request_id(r.headers()).map(str::to_owned);
+        let tag = crate::bounded_body(r, 16 * 1024)
+            .await
+            .ok()
+            .and_then(|b| error_tag(&b));
         tracing::warn!(
             provider = "exa",
             kind = "http",
-            status = r.status().as_u16(),
-            request_id = crate::provider::request_id(r.headers()),
+            status,
+            tag = tag.as_deref(),
+            request_id = req_id.as_deref(),
             "web request failed"
         );
-        return Err(r.status().as_u16());
+        return Err(Fault { status, tag });
     }
     let bytes = crate::bounded_body(r, 4 * 1024 * 1024)
         .await
-        .map_err(|_| 0u16)?;
-    let v: V = serde_json::from_slice(&bytes).map_err(|_| 0u16)?;
+        .map_err(|_| Fault {
+            status: 0,
+            tag: None,
+        })?;
+    let v: V = serde_json::from_slice(&bytes).map_err(|_| Fault {
+        status: 0,
+        tag: None,
+    })?;
     if !v["results"].is_array() || !v["error"].is_null() {
-        return Err(0);
+        return Err(Fault {
+            status: 0,
+            tag: None,
+        });
     }
     let cost = micros(&v["costDollars"]["total"], &V::Null);
     Ok((v, cost))
