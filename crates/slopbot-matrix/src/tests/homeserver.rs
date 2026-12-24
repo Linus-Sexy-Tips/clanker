@@ -301,9 +301,13 @@ async fn check_sync_progress(direct: bool) -> anyhow::Result<()> {
                     let request = paths.recv().await.unwrap();
                     assert!(request.contains(from), "{request}");
                 }
-                let last = [paths.recv().await.unwrap(),paths.recv().await.unwrap()];
-                assert!(last.iter().any(|p|p.contains("since=done")));
-                assert!(last.iter().any(|p|p.contains("/event/")));
+                let mut saw_sync = false;
+                let mut saw_event = false;
+                while !(saw_sync && saw_event) {
+                    let p = paths.recv().await.unwrap();
+                    saw_sync |= p.contains("since=done");
+                    saw_event |= p.contains("/event/");
+                }
             } => {}
         }
     })
@@ -711,5 +715,99 @@ async fn history_keeps_final_bot_edit_and_only_grants_human_sources() -> anyhow:
             .get(cache, "$draft", &tier.fingerprint)
             .is_none()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_rooted_on_bot_message_triggers_without_explicit_reply() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fetches = Arc::new(Mutex::new(vec![]));
+    let seen = fetches.clone();
+    let (app, room) = group_fixture(
+        dir.path(),
+        Arc::new(move |_, path, _| {
+            if let Some((_, id)) = path.split_once("/event/") {
+                seen.lock().unwrap().push(id.to_owned());
+                let (sender, kind, ts) = match id {
+                    "$bot_root" => (BOT, "m.text", 10),
+                    "$bot_notice" => (BOT, "m.notice", 10),
+                    "$bot_reply" => (BOT, "m.text", 10),
+                    "$human_root" => (THIRD, "m.text", 10),
+                    _ => return (404, json!({"errcode":"M_NOT_FOUND","error":"absent"})),
+                };
+                let mut ev = message("root").raw;
+                ev["room_id"] = json!(ROOM);
+                ev["event_id"] = json!(id);
+                ev["sender"] = json!(sender);
+                ev["origin_server_ts"] = json!(ts);
+                ev["content"]["msgtype"] = json!(kind);
+                return (200, ev);
+            }
+            (404, json!({"errcode":"M_NOT_FOUND","error":"absent"}))
+        }),
+    )
+    .await?;
+
+    let thread_msg = |id: &str, root: &str, reply_to: &str, fallback: bool| {
+        let mut msg = message("follow up");
+        msg.raw["event_id"] = json!(id);
+        msg.raw["origin_server_ts"] = json!(slopbot_core::now());
+        msg.raw["content"]["m.relates_to"] = json!({
+            "rel_type": "m.thread",
+            "event_id": root,
+            "is_falling_back": fallback,
+            "m.in_reply_to": { "event_id": reply_to }
+        });
+        msg
+    };
+
+    // Unaddressed thread message with fallback reply on a regular bot message triggers and remembers the thread.
+    let job = app
+        .prepare(&room, thread_msg("$u1", "$bot_root", "$bot_root", true), 0)
+        .await?
+        .unwrap();
+    assert!(!job.reply.dm);
+    assert!(app.db.lock().unwrap().known(ROOM, "$bot_root")?);
+
+    // Next plain message in that thread uses the saved root without another remote fetch.
+    fetches.lock().unwrap().clear();
+    assert!(
+        app.prepare(&room, thread_msg("$u2", "$bot_root", "$u1", true), 0)
+            .await?
+            .is_some()
+    );
+    assert!(fetches.lock().unwrap().is_empty());
+
+    // Threads rooted on bot notices or human messages do not trigger unaddressed messages.
+    assert!(
+        app.prepare(
+            &room,
+            thread_msg("$u3", "$bot_notice", "$bot_notice", true),
+            0
+        )
+        .await?
+        .is_none()
+    );
+    assert!(
+        app.prepare(
+            &room,
+            thread_msg("$u4", "$human_root", "$bot_reply", true),
+            0
+        )
+        .await?
+        .is_none()
+    );
+
+    // An explicit reply to the bot inside a human-rooted thread still triggers without adopting the thread.
+    assert!(
+        app.prepare(
+            &room,
+            thread_msg("$u5", "$human_root", "$bot_reply", false),
+            0
+        )
+        .await?
+        .is_some()
+    );
+    assert!(!app.db.lock().unwrap().known(ROOM, "$human_root")?);
     Ok(())
 }

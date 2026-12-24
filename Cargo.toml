@@ -3,7 +3,7 @@ members = ["crates/slopbot-core","crates/slopbot-fluxer","crates/slopbot-matrix"
 resolver = "3"
 
 [workspace.package]
-version = "1.0.6"
+version = "1.0.7"
 license = "AGPL-3.0-or-later"
 edition = "2024"
 

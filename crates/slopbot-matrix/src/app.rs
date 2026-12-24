@@ -298,7 +298,7 @@ impl App {
             return Ok(None);
         }
         let user = msg.sender().to_owned();
-        let known = self.known_thread(id, &msg)?;
+        let mut known = self.known_thread(id, &msg)?;
         let direct = self
             .db
             .lock()
@@ -309,6 +309,7 @@ impl App {
         if !direct
             && !known
             && msg.parent().is_none()
+            && msg.thread().is_none()
             && msg
                 .addressed(&m.user_id, &m.command_prefix, false, false, false, None)
                 .is_none()
@@ -333,20 +334,54 @@ impl App {
             known,
             display.as_deref(),
         );
-        if body.is_none()
-            && let Some(parent) = msg.parent()
-            && let Ok(prev) = fetch(room, parent).await
-            && prev.sender() == m.user_id
-            && prev.regular()
-        {
-            body = msg.addressed(
-                &m.user_id,
-                &m.command_prefix,
-                dm,
-                true,
-                known,
-                display.as_deref(),
+        let mut remember_root = None;
+        if body.is_none() {
+            let root = (!known).then(|| msg.thread()).flatten();
+            let parent = msg.parent().filter(|p| Some(*p) != root);
+            let (root_ev, parent_ev) = tokio::join!(
+                async {
+                    match root {
+                        Some(id) => fetch(room, id).await.ok(),
+                        None => None,
+                    }
+                },
+                async {
+                    match parent {
+                        Some(id) => fetch(room, id).await.ok(),
+                        None => None,
+                    }
+                },
             );
+            if let Some(ev) = root_ev.as_ref()
+                && ev.sender() == m.user_id
+                && ev.regular()
+                && ev.time() >= boundary
+            {
+                known = true;
+                remember_root = root.map(str::to_owned);
+                body = msg.addressed(
+                    &m.user_id,
+                    &m.command_prefix,
+                    dm,
+                    false,
+                    true,
+                    display.as_deref(),
+                );
+            } else if msg.parent().is_some()
+                && parent_ev
+                    .as_ref()
+                    .or(root_ev.as_ref().filter(|ev| Some(ev.id()) == msg.parent()))
+                    .is_some_and(|prev| prev.sender() == m.user_id && prev.regular())
+            {
+                body = msg.addressed(
+                    &m.user_id,
+                    &m.command_prefix,
+                    dm,
+                    true,
+                    known,
+                    display.as_deref(),
+                );
+            }
         }
         let Some(text) = body else { return Ok(None) };
         let operator = user == m.owner || self.policy()?.admins.contains(&user);
@@ -374,6 +409,14 @@ impl App {
         let mut reply = Reply::new(self.clone(), room.clone(), msg, dm, boundary);
         if generation != reply.generation {
             return Ok(None);
+        }
+        if let Some(root) = remember_root
+            && trusted
+        {
+            self.db
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remember(id, &root)?;
         }
         reply.privileged = privileged && trusted;
         if command.is_some() {
@@ -653,10 +696,11 @@ impl App {
                     }
                     let encrypted = msg.raw["type"] == "m.room.encrypted";
                     let strict = matches!(&event.kind,TimelineEventKind::UnableToDecrypt{utd_info,..} if matches!(utd_info.reason,UnableToDecryptReason::SenderIdentityNotTrusted(_)));
-                    // A reply without an explicit mention may need a remote parent
-                    // lookup. Keep those lookups off the sync loop too.
+                    // A reply or thread message without an explicit mention may need
+                    // a remote parent or thread-root lookup. Keep those lookups off
+                    // the sync loop too.
                     let parent_lookup = msg.regular()
-                        && msg.parent().is_some()
+                        && (msg.parent().is_some() || msg.thread().is_some())
                         && msg
                             .addressed(
                                 &self.config.user_id,
